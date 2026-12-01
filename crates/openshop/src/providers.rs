@@ -179,7 +179,7 @@ impl<P: ProviderConfig> ProviderStore<P> {
     /// Saves `config` as a whole, passwords included: an empty password is no
     /// password. Validated with the rules of the `#[field]`s, then encrypted.
     pub async fn save(&self, config: P) -> Result<Saved> {
-        let config = Value::Object(config.to_config());
+        let config = Value::Object(config.to_config()?);
         self.save_raw(&config, BlankPassword::IsBlank).await
     }
 
@@ -216,7 +216,8 @@ impl<P: ProviderConfig> ProviderStore<P> {
     }
 
     /// Runs the `#[checker]` of the provider with the configuration saved, or
-    /// the one its `#[loader]` gives, and keeps what it answered. Fails when the provider has no checker.
+    /// the one its `#[loader]` gives, and keeps what it answered unless the
+    /// configuration changed meanwhile. Fails when the provider has no checker.
     pub async fn check(&self) -> Result<Check> {
         self.provider()?;
         let outcome = check_provider_connection(&self.app, self.owner(), self.name).await?;
@@ -242,7 +243,7 @@ impl<P: ProviderConfig> ProviderStore<P> {
 
     fn forget_loaded(&self) {
         if let Some(connectors) = &self.connectors {
-            connectors.forget_loaded();
+            connectors.forget_loaded(self.name);
         }
     }
 }

@@ -239,8 +239,8 @@ When it runs:
 
 - At the first call of a method of that provider in a context. The connectors
   of the context keep the result, and calls made at the same time share one
-  run. The other providers are not loaded. A failure is not kept: the next
-  call runs the loader again.
+  run, its failure included. The other providers are not loaded. A failure is
+  not kept: the next call runs the loader again.
 - At each connection check, within its 10 seconds.
 - Never to show a page or a status, nor for a method a test fakes.
 
@@ -251,10 +251,14 @@ or rate limited API caches its answers itself.
 The result stays in memory: it is never written to the database, nor returned
 by the Admin API or a page. When the loader fails in a call, the caller
 receives `Loading the configuration of provider "erp" failed: …` with the text
-of a `PublicError`; any other error is logged under an id, and the caller
-receives that id instead, since the error of a run is saved and shown in the
-admin. The same rule applies to the [check](#checker). The log holds the full
-error: do not put a credential in it.
+of a `PublicError`; of any other error, the caller receives an id, since the
+error of a run is saved and shown in the admin. The same rule applies to the
+[check](#checker). The logs and Sentry get that id and the category of the
+error (`http`, `database`, `shopify`, `timeout`, `json`, `io`,
+`configuration` or `error`), never its text, which can hold a credential. A panic
+is told by the place it happened at, without its message, unless it is in a task the loader spawned. Log in the
+loader what helps to diagnose it, or return a `PublicError`. A value of the
+struct that cannot be serialized fails the load, with the name of its field.
 
 The providers page shows the form of the fields that are not `dynamic`, and no
 form when there are none. A provider with a loader and no required field is
@@ -643,7 +647,9 @@ What is and is not checked:
   config, is only known when the call happens. A config that does not fit `C`,
   such as the empty object of a shop that saved nothing, fails with
   `Invalid configuration for provider "warehouse": missing field `apiUrl``
-  before the method runs.
+  before the method runs. Only the fields the provider has when `.handle` is
+  called are named, and no value is quoted: any other error is
+  `it does not have the expected type`.
 
 A typed call is still an ordinary method. `connectors.call("warehouse", "push", …)`
 reaches it, with arguments that do not deserialize refused as
@@ -659,12 +665,13 @@ of a fake without a rule, fails with
 `.typed_checker(…)` takes the config as a [typed value](#typed-calls) instead,
 and answers with an error when the saved config does not fit the type. The
 admin check endpoint saves `lastCheckedAt` and `lastCheckOk` only when a config
-row already exists or the provider has a [loader](#loader). A checker error produces `{ ok: false, error }` with HTTP
+row already exists or the provider has a [loader](#loader), and the
+configuration was not saved or removed while the check ran. A checker error produces `{ ok: false, error }` with HTTP
 500. Only an error written for the client is shown: return
 `PublicError::new("API key rejected")` (`Err(PublicError::new(…).into())`, or
 `bail!(PublicError::new(…))`). Any other error, such as a `reqwest` error whose
-message holds the URL, or a decoding error that quotes a stored value, is
-logged under an id, and the response has `error: "Error: Internal error (error
+message holds the URL, is logged under an id by its category, without its
+text, as that of a [loader](#loader) is, and the response has `error: "Error: Internal error (error
 id <id>)"` and `errorId` instead of its text. A checker that takes longer than 10 seconds produces
 `{ ok: false, error }` with HTTP 504. Returning `false` produces `{ ok: false }`
 with HTTP 200. A provider

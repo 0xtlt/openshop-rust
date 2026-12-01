@@ -236,7 +236,7 @@ pub fn form(input: &DeriveInput, derive: &str, what: &str) -> syn::Result<Form> 
         writers.push(quote! {
             config.insert(
                 ::std::string::String::from(#key),
-                ::openshop::serde_json::to_value(&self.#ident).unwrap_or(::openshop::Value::Null),
+                ::openshop::builder::provider_field_to_value(&self.#ident, #key)?,
             );
         });
         if options.dynamic {
@@ -321,10 +321,10 @@ pub fn derive_config(input: DeriveInput) -> syn::Result<TokenStream> {
             }
 
             #[allow(unused_mut)]
-            fn to_config(&self) -> ::openshop::JsonMap {
+            fn to_config(&self) -> ::openshop::Result<::openshop::JsonMap> {
                 let mut config = ::openshop::JsonMap::new();
                 #(#writers)*
-                config
+                ::core::result::Result::Ok(config)
             }
         }
 
@@ -654,7 +654,7 @@ pub fn provider(name: Option<LitStr>, mut item: ItemImpl) -> syn::Result<TokenSt
             .loader(|ctx: ::openshop::ProviderLoaderContext| async move {
                 let _ = &ctx;
                 let config: Self = ::openshop::builder::MethodResult::into_result(Self::#load(#context).await)?;
-                ::core::result::Result::Ok(::openshop::ProviderConfig::to_config(&config))
+                ::openshop::ProviderConfig::to_config(&config)
             })
         }
     });
@@ -772,7 +772,7 @@ mod tests {
             "batch_size : :: openshop :: builder :: provider_field_value :: < u32 > (& mut config , \"batch\") ?",
             "impl < 'de > :: openshop :: serde :: Deserialize < 'de > for Warehouse",
             "const FIELD_KEYS : & 'static [(& 'static str , & 'static str)] = & [(\"api_url\" , \"apiUrl\") , (\"api_key\" , \"apiKey\") , (\"region\" , \"region\") , (\"batch_size\" , \"batch\")] ;",
-            "config . insert (:: std :: string :: String :: from (\"batch\") , :: openshop :: serde_json :: to_value (& self . batch_size)",
+            "config . insert (:: std :: string :: String :: from (\"batch\") , :: openshop :: builder :: provider_field_to_value (& self . batch_size , \"batch\") ?",
         ] {
             assert!(generated.contains(expected), "missing `{expected}` in:\n{generated}");
         }
@@ -872,7 +872,7 @@ mod tests {
             "const FIELD_KEYS : & 'static [(& 'static str , & 'static str)] = & [(\"account_id\" , \"accountId\")] ;",
             "const DYNAMIC_KEYS : & 'static [& 'static str] = & [\"secret\"] ;",
             "token : :: openshop :: builder :: provider_field_value :: < Secret > (& mut config , \"secret\") ?",
-            "config . insert (:: std :: string :: String :: from (\"secret\") , :: openshop :: serde_json :: to_value (& self . token)",
+            "config . insert (:: std :: string :: String :: from (\"secret\") , :: openshop :: builder :: provider_field_to_value (& self . token , \"secret\") ?",
         ] {
             assert!(generated.contains(expected), "missing `{expected}` in:\n{generated}");
         }

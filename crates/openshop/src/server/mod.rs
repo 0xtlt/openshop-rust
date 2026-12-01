@@ -22,6 +22,7 @@ pub mod log_query;
 pub mod mcp;
 pub mod ops;
 mod pages;
+pub(crate) mod provider_callbacks;
 pub mod provider_config;
 pub mod proxy;
 mod reload;

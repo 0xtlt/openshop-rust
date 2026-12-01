@@ -17,8 +17,28 @@
 - The connectors of a context load the configuration of a provider at the
   first call of that provider, instead of those of every provider at the first
   call of any.
-- `Invalid configuration for provider …` no longer quotes the value that does
-  not fit the type of the configuration: it shows `[redacted]`.
+- `Invalid configuration for provider …` no longer shows the error of a
+  `Deserialize`, which can quote a value: it names the field of the form that
+  is missing or does not have the expected type, when it is one.
+- What the checker of a provider fails with, when it is not a `PublicError`,
+  is logged and reported by its category (`http`, `database`, `panic`…) and an
+  id, without its text. The message of a panic in a checker or a loader is
+  neither printed nor reported.
+- A connection check no longer stores its answer when the configuration was
+  saved or removed while it ran, and reading the configuration counts in its
+  10 seconds.
+- Saving or removing the configuration of a provider with `config_of` makes
+  the connectors of the context forget that provider alone.
+
+### Migration
+
+- `ProviderStatus::dynamic` is a new public field: Rust code that builds a
+  `ProviderStatus` adds it, or ends with `..Default::default()`, and code that
+  destructures one adds it or `..`.
+- `ProviderConfig::to_config` returns a `Result<JsonMap>` instead of a
+  `JsonMap`: a field that cannot be serialized is an error instead of a
+  `null`. Code that calls it adds `?`; `#[derive(ProviderConfig)]` implements
+  it.
 
 ## 0.1.0-rc.11
 

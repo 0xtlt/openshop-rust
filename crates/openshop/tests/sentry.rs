@@ -875,3 +875,78 @@ fn what_a_url_carries_of_secrets_is_not_sent_in_a_trace_context() {
     let sent = format!("{:?}", the_only(events));
     assert!(!sent.contains("SECRET") && !sent.contains("hunter2"), "{sent}");
 }
+
+#[test]
+fn what_a_loader_or_a_checker_fails_with_is_reported_without_its_secrets() {
+    use openshop::builder::Provider;
+    const SECRET: &str = "vault-secret-4242";
+
+    fn fail(panics: bool) -> openshop::Result<()> {
+        if panics {
+            panic!("token={SECRET}");
+        }
+        Err(openshop::anyhow!("GET https://vault.test failed with {SECRET}").context(format!("token={SECRET}")))
+    }
+
+    let events = captured(async {
+        let mut config = OpenShopConfig::builder();
+        for (name, panics) in [("failing", false), ("panicking", true)] {
+            let loading = Provider::new(format!("{name}Loader"))
+                .loader(move |_| async move {
+                    // Wherever in the future, and on whichever poll.
+                    tokio::task::yield_now().await;
+                    fail(panics).map(|()| Default::default())
+                })
+                .checker(|_| async { Ok(true) })
+                .method("ping", |_, _| async { Ok(json!(null)) });
+            // Not even a future yet.
+            let checking = Provider::new(format!("{name}Checker")).checker(move |_| {
+                let failed = fail(panics);
+                async move { failed.map(|()| true) }
+            });
+            config = config.provider(loading).provider(checking);
+        }
+        let flow = Flow::new(FLOW, |ctx: FlowContext| async move {
+            let provider = ctx.input["provider"].as_str().unwrap().to_string();
+            ctx.connectors.call(&provider, "ping", ()).await.map(|_| ())
+        })
+        .concurrency(openshop::Concurrency::Allow);
+        let ctx = context(config.flow(flow).build().unwrap()).await;
+        for provider in ["failingLoader", "panickingLoader"] {
+            // With the providers of the application, not fakes.
+            let run = ctx.dispatch_flow(FLOW, json!({ "provider": provider })).await.unwrap();
+            let outcome = run_flow(
+                &ctx.app,
+                RunFlowOptions::new(run, FLOW, &ctx.shop).input(json!({ "provider": provider })),
+            )
+            .await
+            .unwrap();
+            let RunOutcome::Failed { error, .. } = outcome else {
+                panic!("the loader failed");
+            };
+            assert!(!error.contains(SECRET), "{error}");
+        }
+        for provider in ["failingLoader", "panickingLoader", "failingChecker", "panickingChecker"] {
+            let path = format!("/api/providers/{provider}/check");
+            let body = ctx.post(&path).send().await.unwrap().text().await.unwrap();
+            assert!(body.contains("\"ok\":false") && !body.contains(SECRET), "{body}");
+        }
+        ctx.shutdown().await.unwrap();
+    });
+
+    for event in &events {
+        let sent = format!("{event:?}");
+        assert!(!sent.contains(SECRET) && !sent.contains("vault.test"), "{sent}");
+    }
+    for expected in [
+        "Loading the configuration of provider \"failingLoader\" failed: error (error id ",
+        "Loading the configuration of provider \"panickingLoader\" failed: panic at ",
+        "Check of provider \"failingLoader\" failed: error (error id ",
+        "Check of provider \"panickingLoader\" failed: panic at ",
+        "Check of provider \"failingChecker\" failed: error (error id ",
+        "Check of provider \"panickingChecker\" failed: panic at ",
+    ] {
+        let reported = events.iter().any(|event| message(event).starts_with(expected));
+        assert!(reported, "{expected}: {events:#?}");
+    }
+}

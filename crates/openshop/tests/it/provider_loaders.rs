@@ -2,7 +2,9 @@
 //! `#[loader]` in a `#[provider]` block.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use crate::common::{LogCapture, check_provider, save_provider_config, shop_connectors as connectors};
 use openshop::builder::{Field, Flow, Provider, ProviderCall};
@@ -10,8 +12,10 @@ use openshop::prelude::*;
 use openshop::providers::{Check, ProviderStatus, Saved};
 use openshop::server::ServerOptions;
 use openshop::testing::{TestContext, TestOptions};
+use openshop::{Connectors, OpenShop};
 use openshop::{JsonMap, OpenShopConfig, UiSource};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 /// What the vault gives, which must never be saved nor shown.
 const SECRET: &str = "vault-secret-4242";
@@ -459,11 +463,12 @@ async fn an_error_of_a_loader_reaches_the_caller_without_its_secrets(ctx: &TestC
         "{error}"
     );
     assert!(!error.contains(SECRET), "{error}");
-    // The cause is in the logs of the server, under the id.
+    // Its category is in the logs of the server, under the id.
     let id = error.split("error id ").nth(1).unwrap().split(')').next().unwrap();
     let logged = logs.text();
     let line = logged.lines().find(|line| line.contains(id)).expect("logged");
-    assert!(line.contains("https://vault.test"), "{line}");
+    assert!(line.contains(r#""category":"error""#), "{line}");
+    assert!(!logged.contains("vault.test"), "{logged}");
 
     // An error written for a client is the only part of the failure shown.
     save_provider_config(ctx, "broken", json!({ "mode": "public" })).await;
@@ -474,6 +479,16 @@ async fn an_error_of_a_loader_reaches_the_caller_without_its_secrets(ctx: &TestC
     );
     assert!(!error.contains(SECRET), "{error}");
 
+    // A panic is a failure of the loader, and says where it happened.
+    save_provider_config(ctx, "broken", json!({ "mode": "panic" })).await;
+    let error = shown(ping().await.unwrap_err());
+    assert!(
+        error.contains("Loading the configuration of provider \"broken\" failed: loader panicked"),
+        "{error}"
+    );
+    assert!(!error.contains(SECRET), "{error}");
+    assert!(logs.text().contains("provider_loaders.rs"), "{}", logs.text());
+
     // A failure is not kept: the next call of the same context loads again.
     let connectors = connectors(ctx).await;
     assert!(Broken::on(&connectors).ping().await.is_err());
@@ -483,14 +498,16 @@ async fn an_error_of_a_loader_reaches_the_caller_without_its_secrets(ctx: &TestC
     // Nor is a value quoted when the method cannot read it.
     let error = shown(connectors.call("bad", "ping", ()).await.unwrap_err());
     assert!(
-        error.contains("Invalid configuration for provider \"bad\": invalid type: string [redacted], expected u32"),
+        error.contains("Invalid configuration for provider \"bad\": it does not have the expected type"),
         "{error}"
     );
     assert!(!error.contains(SECRET), "{error}");
+    assert!(!logs.text().contains(SECRET), "{}", logs.text());
 }
 
 #[openshop::test(context())]
 async fn a_check_whose_loader_fails_answers_without_its_secrets(ctx: &TestContext) {
+    let logs = LogCapture::start().await;
     let store = Broken::config_of(ctx);
     let failed = check_provider(ctx, "broken").await;
     assert_eq!(failed["ok"], false);
@@ -510,6 +527,9 @@ async fn a_check_whose_loader_fails_answers_without_its_secrets(ctx: &TestContex
         save_provider_config(ctx, "broken", json!({ "mode": mode })).await;
         assert_eq!(store.check().await.unwrap(), Check::Failed(message.to_string()));
     }
+    let logged = logs.text();
+    assert!(logged.contains("Check of provider \"broken\" failed"), "{logged}");
+    assert!(!logged.contains(SECRET), "{logged}");
 }
 
 #[openshop::test(context())]
@@ -531,4 +551,380 @@ async fn a_loader_context_does_not_print_nor_quote_what_is_saved(ctx: &TestConte
         format!("{error:#}"),
         "Invalid configuration for provider \"erp\": field `apiKey` does not have the expected type"
     );
+}
+
+/// Runs a flow with the providers of the application, not fakes.
+async fn run_flow(ctx: &TestContext, flow: &str) -> openshop::RunOutcome {
+    use openshop::engine::RunFlowOptions;
+    let run = ctx.dispatch_flow(flow, json!({})).await.unwrap();
+    openshop::engine::run_flow(&ctx.app, RunFlowOptions::new(run, flow, &ctx.shop))
+        .await
+        .unwrap()
+}
+
+/// A loader that says when it starts, then waits to be let go.
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
+    fails: AtomicBool,
+    loads: AtomicUsize,
+}
+
+impl Gate {
+    fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(ProviderConfig)]
+struct Gated {
+    account: Option<String>,
+}
+
+#[provider]
+impl Gated {}
+
+/// The provider `gated`, which waits at `gate`, and one that does not.
+async fn gated_context(gate: &Arc<Gate>) -> TestContext {
+    let at = gate.clone();
+    let gated = Gated::provider()
+        .loader(move |ctx| {
+            let gate = at.clone();
+            async move {
+                gate.loads.fetch_add(1, Ordering::SeqCst);
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                if gate.fails.load(Ordering::SeqCst) {
+                    bail!("token={SECRET}");
+                }
+                Ok(ctx.stored)
+            }
+        })
+        .checker(|_| async { Ok(true) })
+        .method("account", |config, _| async move { Ok(json!(config.get("account"))) });
+    let config = OpenShopConfig::builder()
+        .provider(gated)
+        .provider(Vault::provider())
+        .build()
+        .expect("valid config");
+    let options = TestOptions {
+        shop: format!("gated-{}.myshopify.com", Uuid::new_v4().simple()),
+        access_token: Some("offline-token".to_string()),
+        ..Default::default()
+    };
+    TestContext::with_options(config, options).await.expect("test context")
+}
+
+#[tokio::test]
+async fn calls_made_during_a_load_share_its_failure_and_the_next_one_loads_again() {
+    let gate = Arc::new(Gate::default());
+    let ctx = gated_context(&gate).await;
+    let connectors = connectors(&ctx).await;
+    let clone = connectors.clone();
+    gate.fails.store(true, Ordering::SeqCst);
+
+    let (first, second, third, ()) = tokio::join!(
+        connectors.call("gated", "account", ()),
+        clone.call("gated", "account", ()),
+        connectors.call("gated", "account", ()),
+        async {
+            gate.entered.notified().await;
+            gate.release.notify_one();
+        },
+    );
+    let errors = [first, second, third].map(|result| format!("{:#}", result.unwrap_err()));
+    assert_eq!(gate.loads(), 1);
+    assert!(errors[0].contains("failed: Internal error (error id "), "{errors:?}");
+    // The same failure, under the same id.
+    assert!(errors.iter().all(|error| *error == errors[0]), "{errors:?}");
+    assert!(!errors[0].contains(SECRET), "{errors:?}");
+
+    gate.fails.store(false, Ordering::SeqCst);
+    gate.release.notify_one();
+    assert_eq!(clone.call("gated", "account", ()).await.unwrap(), Value::Null);
+    assert_eq!(connectors.call("gated", "account", ()).await.unwrap(), Value::Null);
+    assert_eq!(gate.loads(), 2);
+    ctx.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_load_given_up_is_taken_over_by_a_call_that_waits_for_it() {
+    let gate = Arc::new(Gate::default());
+    let ctx = gated_context(&gate).await;
+    let connectors = connectors(&ctx).await;
+    let given_up = async {
+        tokio::select! {
+            biased;
+            _ = connectors.call("gated", "account", ()) => unreachable!("the gate is closed"),
+            () = gate.entered.notified() => {}
+        }
+        gate.release.notify_one();
+    };
+    let (waited, ()) = tokio::join!(connectors.call("gated", "account", ()), given_up);
+    assert_eq!(waited.unwrap(), Value::Null);
+    ctx.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_check_does_not_mark_a_configuration_saved_meanwhile() {
+    let gate = Arc::new(Gate::default());
+    let ctx = gated_context(&gate).await;
+    let store = Gated::config_of(&ctx);
+    let account = |account: &str| Gated {
+        account: Some(account.to_string()),
+    };
+    let check_while_saving = async |saved: &str| {
+        let (checked, ()) = tokio::join!(store.check(), async {
+            gate.entered.notified().await;
+            assert_eq!(store.save(account(saved)).await.unwrap(), Saved::Saved);
+            gate.release.notify_one();
+        });
+        assert_eq!(checked.unwrap(), Check::Ok);
+        let status = store.status().await.unwrap();
+        assert_eq!(status.value("account").as_deref(), Some(saved));
+        status
+    };
+
+    // Nothing was saved when the check started, then something was.
+    for saved in ["first", "second"] {
+        let status = check_while_saving(saved).await;
+        assert_eq!((status.last_check_ok, status.last_checked_at), (None, None), "{saved}");
+    }
+
+    // Nor does it bring back one removed meanwhile.
+    let (checked, ()) = tokio::join!(store.check(), async {
+        gate.entered.notified().await;
+        assert!(store.remove().await.unwrap());
+        gate.release.notify_one();
+    });
+    assert_eq!(checked.unwrap(), Check::Ok);
+    assert!(saved_rows(&ctx).await.is_empty());
+
+    // The check of what is still saved is kept.
+    assert_eq!(store.save(account("third")).await.unwrap(), Saved::Saved);
+    gate.release.notify_one();
+    assert_eq!(store.check().await.unwrap(), Check::Ok);
+    assert_eq!(store.status().await.unwrap().last_check_ok, Some(true));
+    ctx.shutdown().await.unwrap();
+}
+
+/// Lets more than the time of a check pass for the timers of this runtime.
+async fn skip_the_check_timeout() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_check_that_times_out_keeps_no_answer() {
+    let gate = Arc::new(Gate::default());
+    let ctx = gated_context(&gate).await;
+    let store = Gated::config_of(&ctx);
+    let timed_out = Check::Failed("The check timed out after 10 seconds".to_string());
+
+    // In the loader, whether something is saved or not.
+    for saved in [None, Some("acme")] {
+        if let Some(account) = saved {
+            let account = Some(account.to_string());
+            assert_eq!(store.save(Gated { account }).await.unwrap(), Saved::Saved);
+        }
+        let (checked, ()) = tokio::join!(store.check(), async {
+            gate.entered.notified().await;
+            skip_the_check_timeout().await;
+        });
+        assert_eq!(checked.unwrap(), timed_out);
+        assert_eq!(store.status().await.unwrap().last_check_ok, None);
+        assert_eq!(saved_rows(&ctx).await.len(), usize::from(saved.is_some()));
+    }
+
+    // Or before it, when the database does not answer.
+    let loads = gate.loads();
+    let mut lock = ctx.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE provider_configs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let (checked, ()) = tokio::join!(store.check(), skip_the_check_timeout());
+    assert_eq!(checked.unwrap(), timed_out);
+    assert_eq!(gate.loads(), loads);
+    lock.rollback().await.unwrap();
+    ctx.shutdown().await.unwrap();
+}
+
+/// A context of a shop, with its connectors.
+struct Scope {
+    app: OpenShop,
+    shop: String,
+    connectors: Connectors,
+}
+
+impl ShopScope for Scope {
+    fn shop(&self) -> &str {
+        &self.shop
+    }
+
+    fn shopify_app(&self) -> &str {
+        "default"
+    }
+
+    fn app(&self) -> &OpenShop {
+        &self.app
+    }
+
+    fn scope_connectors(&self) -> Option<&Connectors> {
+        Some(&self.connectors)
+    }
+}
+
+#[openshop::test(context())]
+async fn saving_a_provider_forgets_what_was_loaded_for_it_alone(ctx: &TestContext) {
+    let scope = Scope {
+        app: ctx.app.clone(),
+        shop: ctx.shop.clone(),
+        connectors: connectors(ctx).await,
+    };
+    let clone = scope.connectors.clone();
+    let store = Erp::config_of(&scope);
+    let erp = |account: &str| Erp {
+        account_id: account.to_string(),
+        region: None,
+        token: String::new(),
+    };
+    assert_eq!(store.save(erp("a")).await.unwrap(), Saved::Saved);
+    Vault::on(&scope.connectors).describe().await.unwrap();
+    assert!(Erp::on(&clone).whoami().await.unwrap().starts_with("a in"));
+
+    assert_eq!(store.save(erp("b")).await.unwrap(), Saved::Saved);
+    for connectors in [&scope.connectors, &clone] {
+        assert!(Erp::on(connectors).whoami().await.unwrap().starts_with("b in"));
+        Vault::on(connectors).describe().await.unwrap();
+    }
+    assert_eq!((loads("erp", &ctx.shop), loads("vault", &ctx.shop)), (2, 1));
+
+    store.remove().await.unwrap();
+    for connectors in [&clone, &scope.connectors] {
+        assert!(Erp::on(connectors).whoami().await.is_err());
+        Vault::on(connectors).describe().await.unwrap();
+    }
+    assert_eq!(loads("vault", &ctx.shop), 1);
+}
+
+/// Its errors quote what it holds, under an innocent prefix.
+#[derive(Debug)]
+struct Talkative(String);
+
+impl Serialize for Talkative {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom(format!("missing field `{}`", self.0)))
+    }
+}
+
+impl<'de> Deserialize<'de> for Talkative {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?.to_string();
+        if value.contains("panic") {
+            panic!("{value}");
+        }
+        let reversed: String = value.chars().rev().collect();
+        Err(serde::de::Error::custom(format!("missing field `{value}` {reversed}")))
+    }
+}
+
+/// Its loader gives what cannot be serialized.
+#[derive(ProviderConfig)]
+struct Unwritable {
+    #[field(dynamic)]
+    token: Talkative,
+}
+
+static UNWRITABLE_LOADS: AtomicUsize = AtomicUsize::new(0);
+
+#[provider]
+impl Unwritable {
+    #[loader]
+    async fn load() -> Result<Self> {
+        UNWRITABLE_LOADS.fetch_add(1, Ordering::SeqCst);
+        Ok(Self {
+            token: Talkative(SECRET.to_string()),
+        })
+    }
+
+    #[checker]
+    async fn check(&self) -> Result<bool> {
+        Ok(true)
+    }
+
+    pub async fn ping(&self) -> Result<String> {
+        Ok(self.token.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn no_error_of_serde_quotes_a_configuration() {
+    const READ: ProviderCall<(), ()> = ProviderCall::new("talkative", "read");
+    let talkative = Provider::new("talkative")
+        .field("token", Field::text("Token"))
+        .loader(|ctx| async move {
+            let panics = ctx.stored.contains_key("token");
+            Ok(object(
+                json!({ "token": if panics { format!("panic {SECRET}") } else { SECRET.to_string() } }),
+            ))
+        })
+        .typed_checker(|_: Talkative| async { Ok(true) })
+        .handle(READ, |_: Talkative, ()| async { Ok(()) });
+    let config = OpenShopConfig::builder()
+        .provider(talkative)
+        .provider(Unwritable::provider())
+        .flow(
+            Flow::new("read", |ctx| async move { ctx.connectors.invoke(READ, &()).await })
+                .concurrency(openshop::Concurrency::Allow),
+        )
+        .build()
+        .unwrap();
+    let options = TestOptions {
+        access_token: Some("offline-token".to_string()),
+        ..Default::default()
+    };
+    let ctx = TestContext::with_options(config, options).await.unwrap();
+    let logs = LogCapture::start().await;
+    let reversed: String = SECRET.chars().rev().collect();
+    let safe = |text: &str| assert!(!text.contains(SECRET) && !text.contains(&reversed), "{text}");
+
+    let expected = "Invalid configuration for provider \"talkative\": it does not have the expected type";
+    for saved in [None, Some(json!({ "token": "panic" }))] {
+        if let Some(saved) = saved {
+            save_provider_config(&ctx, "talkative", saved).await;
+        }
+        let openshop::RunOutcome::Failed { error, .. } = run_flow(&ctx, "read").await else {
+            panic!("the flow failed");
+        };
+        assert!(error.contains(expected), "{error}");
+        safe(&error);
+        let checked = check_provider(&ctx, "talkative").await;
+        let id = checked["errorId"].as_str().expect("an error id").to_string();
+        assert_eq!(checked["error"], format!("Error: Internal error (error id {id})"));
+        let logged = logs.text();
+        let line = logged.lines().find(|line| line.contains(&id)).expect("logged");
+        assert!(line.contains(r#""category":"configuration""#), "{line}");
+    }
+    let (errors,): (Option<String>,) = sqlx::query_as("SELECT string_agg(error, ' ') FROM flow_runs")
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+    safe(&errors.unwrap());
+
+    // A value that cannot be serialized is a failure of the load: not kept.
+    let connectors = connectors(&ctx).await;
+    for _ in 0..2 {
+        let error = format!("{:#}", Unwritable::on(&connectors).ping().await.unwrap_err());
+        assert!(error.ends_with("field `token` could not be serialized"), "{error}");
+        safe(&error);
+    }
+    assert_eq!(UNWRITABLE_LOADS.load(Ordering::SeqCst), 2);
+    let checked = check_provider(&ctx, "unwritable").await;
+    assert_eq!(checked["error"], "Error: field `token` could not be serialized");
+    let logged = logs.text();
+    safe(&logged);
+    ctx.shutdown().await.unwrap();
 }

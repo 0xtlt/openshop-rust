@@ -2677,11 +2677,14 @@ async fn a_checker_failing_inside_the_server_is_logged_and_never_shown() {
     }
     assert_ne!(ids[0], ids[1]);
 
-    // The cause is in the log, under the id.
+    // Only the category of the error is in the log, under the id.
     let logged = logs.text();
     for id in &ids {
         let line = logged.lines().find(|line| line.contains(id.as_str())).expect("a line");
-        assert!(line.contains("hunter2"), "{line}");
+        assert!(line.contains(r#""category":"database""#), "{line}");
+    }
+    for secret in ["hunter2", "secret_table", "postgres://", "loading the key"] {
+        assert!(!logged.contains(secret), "{secret} in {logged}");
     }
     ctx.shutdown().await.unwrap();
 }

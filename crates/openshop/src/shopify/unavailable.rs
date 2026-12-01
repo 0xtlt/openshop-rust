@@ -109,6 +109,24 @@ pub(crate) fn run_shop_unavailable(error: &anyhow::Error, shop: &str, shopify_ap
     host.eq_ignore_ascii_case(&shop).then_some(status)
 }
 
+/// The [`ShopUnavailable`] `error` is, for an app named `shopify_app` when it
+/// is a bare refusal of the Admin API, without the rest of its chain. `None`
+/// for any other error.
+pub(crate) fn safe_shop_unavailable(error: &anyhow::Error, shopify_app: &str) -> Option<ShopUnavailable> {
+    let (shop, shopify_app, status) = match error.downcast_ref::<ShopUnavailable>() {
+        Some(known) => (known.shop.as_str(), known.shopify_app.as_str(), known.status),
+        None => {
+            let (status, host) = admin_api_refusal(error)?;
+            (host, shopify_app, status)
+        }
+    };
+    Some(ShopUnavailable {
+        shop: strict_shop_domain(shop)?,
+        shopify_app: shopify_app.to_string(),
+        status,
+    })
+}
+
 /// A refusal of the Admin API in the chain of `error`: its status, one of
 /// [`UNAVAILABLE_STATUSES`], and the host it was sent to.
 fn admin_api_refusal(error: &anyhow::Error) -> Option<(u16, &str)> {

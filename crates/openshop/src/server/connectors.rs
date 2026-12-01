@@ -12,15 +12,16 @@ use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::app::OpenShop;
+use crate::engine::step::error_message;
+use crate::locked;
 use crate::runtime::context_logger::ContextLogger;
 use crate::runtime::logger;
 use crate::server::api::providers::{ProviderOwner, stored_config};
-use crate::server::http::{client_error, public_error};
+use crate::server::provider_callbacks::{CallbackFailure, LoadFailure, run_callback};
 use crate::server::shop_domain::normalize_shop_domain;
 use crate::server::shopify_apps::ResolvedShopifyApp;
 use crate::shopify::client::ShopifyClient;
 use crate::shopify::client_credentials::Grant;
-use crate::shopify::shop_unavailable;
 use crate::types::{JsonMap, Provider, ProviderCall, ProviderLoaderContext, RouteShopContext, RouteShopInput};
 
 pub type ConnectorMethod = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
@@ -47,9 +48,13 @@ impl Connector {
     }
 }
 
-/// The connectors loaded so far. The cell of a provider makes concurrent first
-/// calls load it once, and stays empty when that fails.
-type LoadedConnectors = IndexMap<String, Arc<OnceCell<Connector>>>;
+/// A load of a connector, which the calls made meanwhile wait for and share,
+/// its failure included.
+type Load = OnceCell<Result<Connector, LoadFailure>>;
+
+/// The connectors loaded, or being loaded. A load that fails is removed before
+/// it ends: the calls made from then on start another one.
+type LoadedConnectors = IndexMap<String, Arc<Load>>;
 
 /// Where the connectors of a [`Connectors`] come from.
 enum Source {
@@ -110,26 +115,33 @@ impl Connectors {
                 let Some(definition) = app.config().providers.get(provider) else {
                     return Ok(None);
                 };
-                let cell = loaded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .entry(provider.to_string())
-                    .or_default()
-                    .clone();
+                let cell = locked(loaded).entry(provider.to_string()).or_default().clone();
                 let owner = ProviderOwner { shop, shopify_app };
-                let connector = cell
-                    .get_or_try_init(|| load_connector(app, owner, provider, definition))
-                    .await?;
-                Ok(Some(connector.clone()))
+                let load = async || {
+                    let result = load_connector(app, owner, provider, definition).await;
+                    if result.is_err() {
+                        let mut loaded = locked(loaded);
+                        // Not the load another call started since this one was forgotten.
+                        if loaded.get(provider).is_some_and(|current| Arc::ptr_eq(current, &cell)) {
+                            loaded.shift_remove(provider);
+                        }
+                    }
+                    result
+                };
+                match cell.get_or_init(load).await {
+                    Ok(connector) => Ok(Some(connector.clone())),
+                    Err(failure) => Err(failure.clone().into_error()),
+                }
             }
         }
     }
 
-    /// Forgets the configuration loaded for the shop: the next call reads the
-    /// one saved since. Connectors given as they are keep them.
-    pub(crate) fn forget_loaded(&self) {
+    /// Forgets the configuration loaded for `provider`, and for it alone: its
+    /// next call reads the one saved since. Connectors given as they are keep
+    /// them.
+    pub(crate) fn forget_loaded(&self, provider: &str) {
         if let Source::Shop { loaded, .. } = &*self.source {
-            loaded.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+            locked(loaded).shift_remove(provider);
         }
     }
 
@@ -184,37 +196,19 @@ pub(crate) async fn effective_config(
     name: &str,
     provider: &Provider,
     stored: JsonMap,
-) -> Result<JsonMap> {
+) -> Result<JsonMap, CallbackFailure> {
     let Some(loader) = &provider.loader else {
         return Ok(stored);
     };
-    loader(ProviderLoaderContext {
+    let context = ProviderLoaderContext {
         provider: name.to_string(),
         shop: owner.shop.to_string(),
         shopify_app: owner.shopify_app.to_string(),
         db: app.db().clone(),
         stored,
         app: app.clone(),
-    })
-    .await
-}
-
-/// The error a caller of a connector receives when a loader failed. The error
-/// of a run is stored and shown in the admin, and the one of a vault can hold
-/// a credential: only what was written for a client is kept, and anything
-/// else is logged under an id.
-fn loader_error(name: &str, error: anyhow::Error) -> anyhow::Error {
-    // What the engine recognizes is kept as it is.
-    if shop_unavailable(&error).is_some() {
-        return error;
-    }
-    let what = format!("Loading the configuration of provider \"{name}\" failed");
-    let failure = client_error(&what, &error);
-    let message = format!("{what}: {}", failure.message);
-    match failure.error_id {
-        None => public_error(message),
-        Some(_) => anyhow!(message),
-    }
+    };
+    run_callback("loader", owner, || loader(context)).await
 }
 
 /// The connector of one provider, its methods bound to its configuration.
@@ -223,14 +217,19 @@ async fn load_connector(
     owner: ProviderOwner<'_>,
     name: &str,
     provider: &Provider,
-) -> Result<Connector> {
-    let row = stored_config(app, owner, name).await?;
+) -> Result<Connector, LoadFailure> {
+    // Failures of the framework: the database, or the encryption key.
+    let internal = |error: anyhow::Error| LoadFailure::Internal(error_message(&error));
+    let row = stored_config(app, owner, name)
+        .await
+        .map_err(|error| internal(error.into()))?;
     let stored = app
         .crypto()
-        .decrypt_config(row.as_ref().and_then(|row| row.config.as_ref()))?;
+        .decrypt_config(row.as_ref().and_then(|row| row.config.as_ref()))
+        .map_err(internal)?;
     let config = effective_config(app, owner, name, provider, stored)
         .await
-        .map_err(|error| loader_error(name, error))?;
+        .map_err(|failure| LoadFailure::of_loader(name, &failure))?;
 
     let methods = provider
         .methods

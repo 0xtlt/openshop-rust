@@ -21,7 +21,9 @@ use crate::app::OpenShop;
 use crate::engine::step::StepExecutor;
 use crate::runtime::context_logger::ContextLogger;
 use crate::runtime::flow_logger::FlowLogger;
+use crate::runtime::private_panics;
 use crate::server::connectors::Connectors;
+use crate::server::http::public_error;
 use crate::shopify::client::ShopifyClient;
 
 pub use crate::admin_paths::{
@@ -237,11 +239,11 @@ impl ProviderLoaderContext {
         let missing = value.is_null();
         serde_json::from_value(value).map_err(|_| {
             let problem = if missing {
-                format!("missing field `{key}`")
+                missing_field(key)
             } else {
-                format!("field `{key}` does not have the expected type")
+                unexpected_field(key)
             };
-            crate::server::http::public_error(format!(
+            public_error(format!(
                 "Invalid configuration for provider \"{}\": {problem}",
                 self.provider
             ))
@@ -337,11 +339,13 @@ pub trait ProviderConfig: Sized {
     /// The fields of the form, in the order of the struct.
     fn fields() -> Fields;
 
-    /// Reads a saved configuration. The error names the field that does not fit.
+    /// Reads a saved configuration. The error names the field that does not
+    /// fit, and does not quote its value.
     fn from_config(config: JsonMap) -> std::result::Result<Self, String>;
 
-    /// The configuration as it is saved: each field under its key.
-    fn to_config(&self) -> JsonMap;
+    /// The configuration as it is saved: each field under its key. The error
+    /// names the field that could not be serialized.
+    fn to_config(&self) -> Result<JsonMap>;
 }
 
 /// A Rust type a field of a provider configuration can have.
@@ -407,13 +411,21 @@ impl<T: ProviderField> ProviderField for Option<T> {
 pub fn provider_field_value<T: DeserializeOwned>(config: &mut JsonMap, key: &str) -> std::result::Result<T, String> {
     let value = config.remove(key).unwrap_or(Value::Null);
     let missing = value.is_null();
-    serde_json::from_value(value).map_err(|error| {
+    serde_json::from_value(value).map_err(|_| {
         if missing {
-            format!("missing field `{key}`")
+            missing_field(key)
         } else {
-            format!("field `{key}`: {error}")
+            unexpected_field(key)
         }
     })
+}
+
+/// The value of a field as it is kept in a configuration. The error names the
+/// field and never quotes what its `Serialize` says. Used by the code
+/// `#[derive(ProviderConfig)]` generates.
+#[doc(hidden)]
+pub fn provider_field_to_value<T: Serialize>(value: &T, key: &str) -> Result<Value> {
+    serde_json::to_value(value).map_err(|_| public_error(format!("field `{key}` could not be serialized")))
 }
 
 /// What a provider method returns: a `Result` whose error converts to
@@ -436,49 +448,52 @@ impl<T, E: Into<anyhow::Error>> MethodResult for std::result::Result<T, E> {
     }
 }
 
-/// The stored configuration of a provider as the type its methods expect.
-fn typed_provider_config<C: DeserializeOwned>(provider: &str, config: JsonMap) -> Result<C> {
-    let config = Value::Object(config);
-    let mut quoted = Vec::new();
-    quoted_values(&config, &mut quoted);
-    serde_json::from_value(config).map_err(|error| {
-        let message = format!("Invalid configuration for provider \"{provider}\": {error}");
-        // A missing field names the field and nothing else; any other serde
-        // error quotes the stored value, which can be a credential.
-        if error.to_string().starts_with("missing field") {
-            crate::server::http::public_error(message)
-        } else {
-            anyhow!(without_values(message, &quoted))
-        }
-    })
+/// What is wrong with a field, told by its key and never by its value.
+fn missing_field(key: &str) -> String {
+    format!("missing field `{key}`")
 }
 
-/// The values of a configuration as an error of serde quotes them.
-fn quoted_values(value: &Value, quoted: &mut Vec<String>) {
-    match value {
-        Value::Null | Value::Bool(_) => {}
-        Value::Number(number) => quoted.push(format!("`{number}`")),
-        Value::String(text) if text.is_empty() => {}
-        Value::String(text) => {
-            quoted.push(format!("{text:?}"));
-            quoted.push(format!("`{text}`"));
-            // Unquoted in the error of a hand-written `Deserialize`: too short
-            // a value would hide words of the message.
-            if text.len() >= 6 {
-                quoted.push(text.clone());
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|item| quoted_values(item, quoted)),
-        Value::Object(fields) => fields.values().for_each(|field| quoted_values(field, quoted)),
+fn unexpected_field(key: &str) -> String {
+    format!("field `{key}` does not have the expected type")
+}
+
+/// The configuration of the provider does not fit the type its methods
+/// expect, for a reason that cannot be told without quoting it.
+#[derive(Debug)]
+pub(crate) struct InvalidProviderConfig(String);
+
+impl fmt::Display for InvalidProviderConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Invalid configuration for provider \"{}\": it does not have the expected type",
+            self.0
+        )
     }
 }
 
-/// `message` with the values of a configuration hidden: it ends up in the
-/// error of a run, which is stored and shown in the admin.
-fn without_values(message: String, quoted: &[String]) -> String {
-    quoted
-        .iter()
-        .fold(message, |message, value| message.replace(value.as_str(), "[redacted]"))
+impl std::error::Error for InvalidProviderConfig {}
+
+/// The configuration of a provider as the type its methods expect. `fields`
+/// are the keys of its form.
+///
+/// The error of a `Deserialize` can quote the configuration in any way, and
+/// is never shown: it only selects which of the problems the form can have is
+/// told.
+fn typed_provider_config<C: DeserializeOwned>(provider: &str, fields: &[String], config: JsonMap) -> Result<C> {
+    let read = || serde_json::from_value(Value::Object(config)).map_err(|error: serde_json::Error| error.to_string());
+    let problem = match private_panics::run_sync(read) {
+        Ok(Ok(config)) => return Ok(config),
+        Ok(Err(error)) => fields
+            .iter()
+            .flat_map(|key| [missing_field(key), unexpected_field(key)])
+            .find(|problem| *problem == error),
+        Err(_) => None,
+    };
+    Err(match problem {
+        Some(problem) => public_error(format!("Invalid configuration for provider \"{provider}\": {problem}")),
+        None => InvalidProviderConfig(provider.to_string()).into(),
+    })
 }
 
 /// The arguments of a call as the type its method expects.
@@ -517,6 +532,11 @@ impl Provider {
         self
     }
 
+    /// The keys the form has so far: what an error about a configuration may name.
+    fn field_keys(&self) -> Vec<String> {
+        self.fields.keys().cloned().collect()
+    }
+
     /// Adds several fields, such as those of a [`ProviderConfig`] struct.
     pub fn fields(mut self, fields: Fields) -> Self {
         self.fields.extend(fields);
@@ -545,8 +565,9 @@ impl Provider {
         Fut: Future<Output = Result<bool>> + Send + 'static,
     {
         let provider = self.name.clone();
+        let fields = self.field_keys();
         self.checker(move |config| {
-            let check = typed_provider_config(&provider, config).map(&checker);
+            let check = typed_provider_config(&provider, &fields, config).map(&checker);
             async move { check?.await }
         })
     }
@@ -617,7 +638,8 @@ impl Provider {
     ///
     /// `C` is any `serde` type matching the fields of the provider. Name its
     /// fields after them, usually with `#[serde(rename_all = "camelCase")]`, and
-    /// use `Option` for optional fields.
+    /// use `Option` for optional fields. Add the fields first: an error about a
+    /// configuration that does not fit names those the provider has here.
     pub fn handle<C, A, R, F, Fut>(mut self, call: ProviderCall<A, R>, method: F) -> Self
     where
         C: DeserializeOwned + Send + 'static,
@@ -629,8 +651,9 @@ impl Provider {
         let (provider, name) = (call.provider(), call.method());
         self.typed_calls.push((provider, name));
         let label = format!("{provider}.{name}");
+        let fields = self.field_keys();
         self.method(name, move |config, args| {
-            let call = typed_provider_config(provider, config)
+            let call = typed_provider_config(provider, &fields, config)
                 .and_then(|config| Ok(method(config, typed_arguments(&label, args)?)));
             async move { Ok(serde_json::to_value(call?.await?)?) }
         })
