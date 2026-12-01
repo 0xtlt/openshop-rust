@@ -174,3 +174,41 @@ Before saving production credentials, configure the persistent encryption key
 as described in [Deploy to production](deploy-production.md). See
 [provider secret behavior](../reference/providers.md#secret-behavior) for storage and
 password-update rules.
+
+## Load credentials from a vault
+
+When the credentials live in a vault or come from an API, do not ask the
+merchant for them. Mark the fields `dynamic`, which keeps them out of the form
+and of the database, and return them from a `#[loader]`:
+
+```rust,ignore
+#[derive(ProviderConfig)]
+pub struct Warehouse {
+    #[field(label = "API URL", url)]
+    api_url: String,
+    #[field(dynamic)]
+    api_key: String,
+    #[field(range(min = 1, max = 1000))]
+    batch_size: Option<u32>,
+}
+
+#[provider]
+impl Warehouse {
+    #[loader]
+    async fn load(ctx: ProviderLoaderContext) -> Result<Self> {
+        Ok(Self {
+            // What the merchant saved.
+            api_url: ctx.stored_field("apiUrl")?,
+            batch_size: ctx.stored_field("batchSize")?,
+            // Your function: ask the vault for the key of the shop.
+            api_key: read_vault(&format!("warehouse/{}", ctx.shop)).await?,
+        })
+    }
+
+    // The checker and the methods, unchanged.
+}
+```
+
+The loader runs at the first call of the provider in a context, and at each
+connection check. A provider whose fields are all `dynamic` needs nothing from
+the merchant. See [Loader](../reference/providers.md#loader).

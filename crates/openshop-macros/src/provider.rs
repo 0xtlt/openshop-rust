@@ -1,7 +1,7 @@
 //! `#[derive(ProviderConfig)]` and `#[provider]`: a struct as a provider.
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{
     Attribute, Data, DeriveInput, Expr, Fields, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, LitStr, Pat,
@@ -21,6 +21,8 @@ struct FieldOptions {
     placeholder: Option<LitStr>,
     description: Option<LitStr>,
     password: bool,
+    /// Given by the `#[loader]` of the provider: not in the form.
+    dynamic: bool,
     /// Label and value of each choice.
     select: Option<Vec<(LitStr, LitStr)>>,
     /// The constraints stated by name: `url`, `non_empty`, `range(…)`, `length(…)`.
@@ -100,6 +102,9 @@ fn field_options(field: &syn::Field) -> syn::Result<FieldOptions> {
             } else if meta.path.is_ident("password") {
                 options.password = true;
                 Ok(())
+            } else if meta.path.is_ident("dynamic") {
+                options.dynamic = true;
+                Ok(())
             } else if meta.path.is_ident("select") {
                 set(&mut options.select, &meta, parse_choices)
             } else if meta.path.is_ident("url") {
@@ -120,7 +125,7 @@ fn field_options(field: &syn::Field) -> syn::Result<FieldOptions> {
                 set_value(&mut options.validate, &meta)
             } else {
                 Err(meta.error(
-                    "unknown field option; expected `label`, `name`, `placeholder`, `description`, `password`, `select(…)`, `url`, `non_empty`, `range(…)`, `length(…)` or `validate`",
+                    "unknown field option; expected `label`, `name`, `placeholder`, `description`, `password`, `dynamic`, `select(…)`, `url`, `non_empty`, `range(…)`, `length(…)` or `validate`",
                 ))
             }
         })?;
@@ -136,6 +141,8 @@ pub struct Form {
     pub construct: TokenStream,
     /// `("api_url", "apiUrl")`: the name of each field and its key.
     pub keys: Vec<TokenStream>,
+    /// The keys of the fields that are not in the form.
+    pub dynamic_keys: Vec<String>,
     /// Statements inserting each field of `self` in `config`, a mutable `JsonMap`.
     pub writers: Vec<TokenStream>,
 }
@@ -171,6 +178,7 @@ pub fn form(input: &DeriveInput, derive: &str, what: &str) -> syn::Result<Form> 
     let mut readers = Vec::new();
     let mut named_keys = Vec::new();
     let mut writers = Vec::new();
+    let mut dynamic_keys = Vec::new();
     for field in named {
         let ident = field.ident.as_ref().expect("a named field");
         let ty = &field.ty;
@@ -203,6 +211,40 @@ pub fn form(input: &DeriveInput, derive: &str, what: &str) -> syn::Result<Form> 
             ));
         }
 
+        if options.dynamic {
+            if derive != "ProviderConfig" {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "a `dynamic` field is one of a provider, whose `#[loader]` gives its value",
+                ));
+            }
+            let described = options.label.is_some()
+                || options.placeholder.is_some()
+                || options.description.is_some()
+                || options.password
+                || options.select.is_some()
+                || !options.constraints.is_empty()
+                || options.validate.is_some();
+            if described {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "a `dynamic` field is not in the form: `name` is the only other option it takes",
+                ));
+            }
+        }
+        readers.push(quote!(#ident: ::openshop::builder::provider_field_value::<#ty>(&mut config, #key)?));
+        writers.push(quote! {
+            config.insert(
+                ::std::string::String::from(#key),
+                ::openshop::builder::provider_field_to_value(&self.#ident, #key)?,
+            );
+        });
+        if options.dynamic {
+            dynamic_keys.push(key.clone());
+            keys.push(key);
+            continue;
+        }
+
         // A password or a choice is a string in the form; the type says whether it can be left blank.
         let stated = if options.password {
             Some(quote!(::openshop::builder::Field::password(#label)))
@@ -232,15 +274,8 @@ pub fn form(input: &DeriveInput, derive: &str, what: &str) -> syn::Result<Form> 
         definitions.push(quote! {
             fields.insert(::std::string::String::from(#key), #base #placeholder #description #(#constraints)* #validate);
         });
-        readers.push(quote!(#ident: ::openshop::builder::provider_field_value::<#ty>(&mut config, #key)?));
         let field_name = plain_name(ident);
         named_keys.push(quote!((#field_name, #key)));
-        writers.push(quote! {
-            config.insert(
-                ::std::string::String::from(#key),
-                ::openshop::serde_json::to_value(&self.#ident).unwrap_or(::openshop::Value::Null),
-            );
-        });
         keys.push(key);
     }
 
@@ -255,6 +290,7 @@ pub fn form(input: &DeriveInput, derive: &str, what: &str) -> syn::Result<Form> 
         definitions,
         construct,
         keys: named_keys,
+        dynamic_keys,
         writers,
     })
 }
@@ -265,12 +301,14 @@ pub fn derive_config(input: DeriveInput) -> syn::Result<TokenStream> {
         definitions,
         construct,
         keys,
+        dynamic_keys,
         writers,
     } = form(&input, "ProviderConfig", "provider configuration")?;
 
     Ok(quote! {
         impl ::openshop::ProviderConfig for #name {
             const FIELD_KEYS: &'static [(&'static str, &'static str)] = &[#(#keys),*];
+            const DYNAMIC_KEYS: &'static [&'static str] = &[#(#dynamic_keys),*];
 
             fn fields() -> ::openshop::builder::Fields {
                 let mut fields = ::openshop::builder::Fields::new();
@@ -283,14 +321,14 @@ pub fn derive_config(input: DeriveInput) -> syn::Result<TokenStream> {
             }
 
             #[allow(unused_mut)]
-            fn to_config(&self) -> ::openshop::JsonMap {
+            fn to_config(&self) -> ::openshop::Result<::openshop::JsonMap> {
                 let mut config = ::openshop::JsonMap::new();
                 #(#writers)*
-                config
+                ::core::result::Result::Ok(config)
             }
         }
 
-        // The saved configuration is the only thing the struct is read from.
+        // The configuration is the only thing the struct is read from.
         impl<'de> ::openshop::serde::Deserialize<'de> for #name {
             fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, D::Error>
             where
@@ -474,6 +512,46 @@ pub fn provider(name: Option<LitStr>, mut item: ItemImpl) -> syn::Result<TokenSt
         checker = Some(signature.ident.clone());
     }
 
+    // Nor does the one of the loader.
+    let mut loader: Option<(Ident, bool)> = None;
+    for implemented in &mut item.items {
+        let ImplItem::Fn(function) = implemented else {
+            continue;
+        };
+        let Some(position) = function
+            .attrs
+            .iter()
+            .position(|attribute| attribute.path().is_ident("loader"))
+        else {
+            continue;
+        };
+        let marker = function.attrs.remove(position);
+        marker.meta.require_path_only()?;
+        let signature = &function.sig;
+        if loader.is_some() || has_attribute(&function.attrs, "loader") {
+            return Err(syn::Error::new(
+                signature.ident.span(),
+                "a provider has one `#[loader]`",
+            ));
+        }
+        // The context, by value, when the loader takes it.
+        let takes_context = match signature.inputs.iter().collect::<Vec<_>>().as_slice() {
+            [] => Some(false),
+            [FnArg::Typed(context)] if !matches!(&*context.ty, Type::Reference(_)) => Some(true),
+            _ => None,
+        };
+        let returns = matches!(signature.output, ReturnType::Type(..));
+        let Some(takes_context) =
+            takes_context.filter(|_| signature.asyncness.is_some() && signature.generics.params.is_empty() && returns)
+        else {
+            return Err(syn::Error::new(
+                signature.ident.span(),
+                "the loader is `async fn(ctx: ProviderLoaderContext) -> Result<Self>`",
+            ));
+        };
+        loader = Some((signature.ident.clone(), takes_context));
+    }
+
     let mut methods = Vec::new();
     for implemented in &item.items {
         let ImplItem::Fn(function) = implemented else {
@@ -562,6 +640,24 @@ pub fn provider(name: Option<LitStr>, mut item: ItemImpl) -> syn::Result<TokenSt
             })
         }
     });
+    let no_loader = loader.is_none().then(|| {
+        quote_spanned! {struct_name.span()=>
+            const _: () = ::core::assert!(
+                <#self_type as ::openshop::ProviderConfig>::DYNAMIC_KEYS.is_empty(),
+                "a `#[field(dynamic)]` gets its value from the `#[loader]` of the provider, and this `#[provider]` has none"
+            );
+        }
+    });
+    let loader = loader.map(|(load, takes_context)| {
+        let context = takes_context.then(|| quote!(ctx));
+        quote! {
+            .loader(|ctx: ::openshop::ProviderLoaderContext| async move {
+                let _ = &ctx;
+                let config: Self = ::openshop::builder::MethodResult::into_result(Self::#load(#context).await)?;
+                ::openshop::ProviderConfig::to_config(&config)
+            })
+        }
+    });
     let provider_doc = format!(
         " The provider `{}`: the fields of `{struct_name}` and the methods of this block.",
         name.value()
@@ -576,6 +672,8 @@ pub fn provider(name: Option<LitStr>, mut item: ItemImpl) -> syn::Result<TokenSt
     Ok(quote! {
         #item
 
+        #no_loader
+
         #[allow(private_interfaces)]
         impl #self_type {
             /// The name of the provider.
@@ -587,6 +685,7 @@ pub fn provider(name: Option<LitStr>, mut item: ItemImpl) -> syn::Result<TokenSt
             pub fn provider() -> ::openshop::builder::Provider {
                 ::openshop::builder::Provider::new(#name)
                     .fields(<Self as ::openshop::ProviderConfig>::fields())
+                    #loader
                     #checker
                     #(#handlers)*
             }
@@ -673,7 +772,7 @@ mod tests {
             "batch_size : :: openshop :: builder :: provider_field_value :: < u32 > (& mut config , \"batch\") ?",
             "impl < 'de > :: openshop :: serde :: Deserialize < 'de > for Warehouse",
             "const FIELD_KEYS : & 'static [(& 'static str , & 'static str)] = & [(\"api_url\" , \"apiUrl\") , (\"api_key\" , \"apiKey\") , (\"region\" , \"region\") , (\"batch_size\" , \"batch\")] ;",
-            "config . insert (:: std :: string :: String :: from (\"batch\") , :: openshop :: serde_json :: to_value (& self . batch_size)",
+            "config . insert (:: std :: string :: String :: from (\"batch\") , :: openshop :: builder :: provider_field_to_value (& self . batch_size , \"batch\") ?",
         ] {
             assert!(generated.contains(expected), "missing `{expected}` in:\n{generated}");
         }
@@ -742,7 +841,7 @@ mod tests {
         );
         assert_eq!(
             config_refusal(parse_quote! { struct W { #[field(label = "A", secret)] a: String } }),
-            "unknown field option; expected `label`, `name`, `placeholder`, `description`, `password`, `select(…)`, `url`, `non_empty`, `range(…)`, `length(…)` or `validate`"
+            "unknown field option; expected `label`, `name`, `placeholder`, `description`, `password`, `dynamic`, `select(…)`, `url`, `non_empty`, `range(…)`, `length(…)` or `validate`"
         );
         assert_eq!(
             config_refusal(parse_quote! { struct W { #[field(label = "A", select())] a: String } }),
@@ -755,6 +854,110 @@ mod tests {
         assert_eq!(
             config_refusal(parse_quote! { struct W<T> { #[field(label = "A")] a: T } }),
             "a provider configuration cannot be generic"
+        );
+    }
+
+    #[test]
+    fn a_dynamic_field_is_not_in_the_form() {
+        let generated = derive_config(parse_quote! {
+            struct Erp {
+                account_id: String,
+                #[field(dynamic, name = "secret")]
+                token: Secret,
+            }
+        })
+        .unwrap()
+        .to_string();
+        for expected in [
+            "const FIELD_KEYS : & 'static [(& 'static str , & 'static str)] = & [(\"account_id\" , \"accountId\")] ;",
+            "const DYNAMIC_KEYS : & 'static [& 'static str] = & [\"secret\"] ;",
+            "token : :: openshop :: builder :: provider_field_value :: < Secret > (& mut config , \"secret\") ?",
+            "config . insert (:: std :: string :: String :: from (\"secret\") , :: openshop :: builder :: provider_field_to_value (& self . token , \"secret\") ?",
+        ] {
+            assert!(generated.contains(expected), "missing `{expected}` in:\n{generated}");
+        }
+        assert!(!generated.contains("fields . insert (:: std :: string :: String :: from (\"secret\")"));
+        assert!(!generated.contains("< Secret as"), "{generated}");
+
+        for input in [
+            parse_quote! { struct W { #[field(dynamic, password)] a: String } },
+            parse_quote! { struct W { #[field(dynamic, label = "A")] a: String } },
+            parse_quote! { struct W { #[field(non_empty, dynamic)] a: String } },
+        ] {
+            assert_eq!(
+                config_refusal(input),
+                "a `dynamic` field is not in the form: `name` is the only other option it takes"
+            );
+        }
+        let function: DeriveInput = parse_quote! { struct W { #[field(dynamic)] a: String } };
+        let Err(error) = form(&function, "FunctionConfig", "function configuration") else {
+            panic!("accepted");
+        };
+        assert_eq!(
+            error.to_string(),
+            "a `dynamic` field is one of a provider, whose `#[loader]` gives its value"
+        );
+    }
+
+    #[test]
+    fn a_loader_gives_the_configuration() {
+        let expand = |item: ItemImpl| provider(parse_quote!("erp"), item).unwrap().to_string();
+        let generated = expand(parse_quote! {
+            impl Erp {
+                #[loader]
+                pub async fn load(ctx: ProviderLoaderContext) -> Result<Self> { todo!() }
+                pub async fn ping(&self) -> Result<()> { Ok(()) }
+            }
+        });
+        for expected in [
+            ". loader (| ctx : :: openshop :: ProviderLoaderContext | async move {",
+            "let config : Self = :: openshop :: builder :: MethodResult :: into_result (Self :: load (ctx) . await) ? ;",
+            ":: openshop :: ProviderConfig :: to_config (& config)",
+        ] {
+            assert!(generated.contains(expected), "missing `{expected}` in:\n{generated}");
+        }
+        // The marker is gone, and the loader is not a method.
+        assert!(!generated.contains("# [loader]"), "{generated}");
+        assert!(!generated.contains("const LOAD"), "{generated}");
+        assert!(!generated.contains("DYNAMIC_KEYS"), "{generated}");
+
+        let generated = expand(parse_quote! { impl Erp { #[loader] async fn load() -> Result<Self> { todo!() } } });
+        assert!(generated.contains("(Self :: load () . await)"), "{generated}");
+
+        // Without one, no field can be dynamic.
+        let generated = expand(parse_quote! { impl Erp { } });
+        assert!(
+            generated.contains("< Erp as :: openshop :: ProviderConfig > :: DYNAMIC_KEYS . is_empty ()"),
+            "{generated}"
+        );
+        assert!(!generated.contains(". loader ("), "{generated}");
+    }
+
+    #[test]
+    fn refuses_a_loader_of_another_form() {
+        for item in [
+            parse_quote! { impl W { #[loader] fn load(ctx: ProviderLoaderContext) -> Result<Self> { todo!() } } },
+            parse_quote! { impl W { #[loader] async fn load(&self) -> Result<Self> { todo!() } } },
+            parse_quote! { impl W { #[loader] async fn load(ctx: &ProviderLoaderContext) -> Result<Self> { todo!() } } },
+            parse_quote! { impl W { #[loader] async fn load(ctx: ProviderLoaderContext, deep: bool) -> Result<Self> { todo!() } } },
+            parse_quote! { impl W { #[loader] async fn load<T>(ctx: T) -> Result<Self> { todo!() } } },
+            parse_quote! { impl W { #[loader] async fn load(ctx: ProviderLoaderContext) { } } },
+        ] {
+            assert_eq!(
+                provider_refusal(item),
+                "the loader is `async fn(ctx: ProviderLoaderContext) -> Result<Self>`"
+            );
+        }
+        assert_eq!(
+            provider_refusal(parse_quote! { impl W {
+                #[loader] async fn a() -> Result<Self> { todo!() }
+                #[loader] async fn b() -> Result<Self> { todo!() }
+            } }),
+            "a provider has one `#[loader]`"
+        );
+        assert!(
+            provider_refusal(parse_quote! { impl W { #[loader("load")] async fn a() -> Result<Self> { todo!() } } })
+                .contains("unexpected token in attribute")
         );
     }
 

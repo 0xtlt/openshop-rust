@@ -123,9 +123,9 @@ pub use timestamp::Timestamp;
 pub use types::{
     AdminMenuItem, AdminPageId, AdminPageMode, AdminPagesConfig, Concurrency, Cron, CronShops, ErrorContext,
     FlowContext, FunctionConfig, JsonMap, McpConfig, McpContext, McpPermission, McpResourceContent, McpRiskLevel,
-    ProviderConfig, ProxyAuthKind, ProxyContext, RetryPolicy, RouteAuthContext, RouteAuthOutcome, RouteContext,
-    RouteRequest, RouteShopContext, RouteShopInput, ShopScope, ShopifyAppConfig, ShopifyConfig, ShopifyLaunch,
-    StepOptions, WebhookContext, WorkerConfig,
+    ProviderConfig, ProviderLoaderContext, ProxyAuthKind, ProxyContext, RetryPolicy, RouteAuthContext,
+    RouteAuthOutcome, RouteContext, RouteRequest, RouteShopContext, RouteShopInput, ShopScope, ShopifyAppConfig,
+    ShopifyConfig, ShopifyLaunch, StepOptions, WebhookContext, WorkerConfig,
 };
 
 /// What the code of an application uses, in one import.
@@ -155,10 +155,11 @@ pub mod prelude {
     pub use crate::input;
     pub use crate::{
         AdminContext, App, Cron, ErrorContext, FlowContext, FormState, FunctionConfig, InvalidInput, Liquid, Markup,
-        McpConfig, McpContext, McpPermission, McpRiskLevel, Model, Outcome, PartnerApi, ProviderConfig, ProxyContext,
-        PublicError, QueuedRun, RetryPolicy, RouteAuthContext, RouteAuthOutcome, RouteContext, RunOutcome, ShopScope,
-        ShopifyEndpoints, ShopifyLaunch, Timestamp, Uuid, WebhookContext, WorkerConfig, flow, graphql, liquid,
-        mcp_resource, mcp_tool, provider, proxy, response, route, tracing, validators, webhook,
+        McpConfig, McpContext, McpPermission, McpRiskLevel, Model, Outcome, PartnerApi, ProviderConfig,
+        ProviderLoaderContext, ProxyContext, PublicError, QueuedRun, RetryPolicy, RouteAuthContext, RouteAuthOutcome,
+        RouteContext, RunOutcome, ShopScope, ShopifyEndpoints, ShopifyLaunch, Timestamp, Uuid, WebhookContext,
+        WorkerConfig, flow, graphql, liquid, mcp_resource, mcp_tool, provider, proxy, response, route, tracing,
+        validators, webhook,
     };
     pub use crate::{Context, Result, Value, admin_page, anyhow, app, bail, json, t};
 }
@@ -270,6 +271,9 @@ pub use openshop_macros::Model;
 /// - `placeholder = "…"`, `description = "…"` for help text shown below the
 ///   input, `password`, `select("Label" = "value", …)`, and `name = "…"` for
 ///   another key;
+/// - `dynamic`, for a value the `#[loader]` of the provider gives: it is not
+///   in the form and never saved, and its type is any that implements
+///   `Serialize` and `Deserialize`. `name` is its only other option;
 /// - what a value must satisfy: `url`, `non_empty`, `range(min = …, max = …)`
 ///   for a number, `length(min = …, max = …)` for a text, a bound being
 ///   optional, and `validate = <validator>` for any other rule: one of
@@ -293,6 +297,37 @@ pub use openshop_macros::ProviderConfig;
 /// `Deserialize`. Private methods and associated functions stay ordinary
 /// helpers. A method marked `#[checker]`, `async fn(&self) -> Result<bool>`,
 /// is the connection check of the admin.
+///
+/// A function marked `#[loader]`, `async fn(ctx: ProviderLoaderContext) ->
+/// Result<Self>`, gives the configuration instead of the one the shop saved:
+/// credentials read from a vault or an API when they are needed, and never
+/// saved. See [`ProviderLoaderContext`].
+///
+/// ```
+/// use openshop::{ProviderConfig, ProviderLoaderContext, Result, provider};
+///
+/// #[derive(ProviderConfig)]
+/// pub struct Erp {
+///     account_id: String,
+///     #[field(dynamic)]
+///     token: String,
+/// }
+///
+/// #[provider]
+/// impl Erp {
+///     #[loader]
+///     async fn load(ctx: ProviderLoaderContext) -> Result<Self> {
+///         let account_id: String = ctx.stored_field("accountId")?;
+///         // Ask the vault for the token of the account.
+///         let token = format!("token of {account_id}");
+///         Ok(Self { account_id, token })
+///     }
+///
+///     pub async fn ping(&self) -> Result<bool> {
+///         Ok(!self.account_id.is_empty() && !self.token.is_empty())
+///     }
+/// }
+/// ```
 ///
 /// The block gains:
 ///

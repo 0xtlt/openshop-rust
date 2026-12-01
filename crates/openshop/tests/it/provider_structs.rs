@@ -229,7 +229,7 @@ fn the_struct_reads_a_saved_configuration() {
             json!({ "apiUrl": "u", "apiKey": "k", "batchSize": "many", "useSandbox": false })
         ))
         .unwrap_err(),
-        "field `batchSize`: invalid type: string \"many\", expected u32"
+        "field `batchSize` does not have the expected type"
     );
     // The struct deserializes the same way.
     let error = serde_json::from_value::<Warehouse>(json!({ "apiUrl": "u" })).unwrap_err();

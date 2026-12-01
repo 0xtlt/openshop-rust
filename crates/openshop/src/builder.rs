@@ -34,12 +34,12 @@
 pub use crate::admin::{AdminFunction, AdminPage};
 pub use crate::app::OpenShopBuilder;
 pub use crate::db::Table;
-#[doc(hidden)]
-pub use crate::types::provider_field_value;
 pub use crate::types::{
     CombinesWith, DiscountMode, Field, FieldOption, FieldType, FieldValidator, Fields, Flow, FlowRunFn, Function,
     FunctionOwner, FunctionTitle, FunctionType, InputSchema, McpResource, McpResourceFn, McpTool, McpToolFn,
-    MethodResult, OnErrorFn, Provider, ProviderCall, ProviderChecker, ProviderField, ProviderMethod,
+    MethodResult, OnErrorFn, Provider, ProviderCall, ProviderChecker, ProviderField, ProviderLoader, ProviderMethod,
     ProviderTransformer, Proxy, ProxyHandler, ProxyResponseType, ROUTE_METHODS, RequiredPermission, Route, RouteAuth,
     RouteAuthFn, RouteAuthValue, RouteHandler, RouteMethod, Webhook, WebhookFn,
 };
+#[doc(hidden)]
+pub use crate::types::{provider_field_to_value, provider_field_value};

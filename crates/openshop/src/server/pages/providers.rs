@@ -100,23 +100,31 @@ fn view(providers: &[ProviderItem<'_>], selected: usize, form: &FormState) -> Ma
                         }
                     }
                 }
-                form method="post" {
-                    input type="hidden" name="_action" value=(SAVE);
-                    input type="hidden" name=(PROVIDER) value=(current.name);
-                    s-stack gap="base" {
-                        @for (name, config_field) in &current.provider.fields {
-                            @let input = format!("{CONFIG}{name}");
-                            @let saved = ui::config_value(current.config.get(name));
-                            (ui::config_field(
-                                &input,
-                                config_field,
-                                saving.value_or(&input, &saved),
-                                current.has_saved_value(name),
-                                saving.error(&input),
-                            ))
-                        }
-                        s-box {
-                            s-button type="submit" variant="primary" { "Save" }
+                @if current.is_dynamic() {
+                    s-box paddingBlockEnd="base" {
+                        s-text color="subdued" { "The credentials of this provider are loaded by the app when it uses them." }
+                    }
+                }
+                // Nothing to fill in when the loader gives everything.
+                @if !current.is_dynamic() || !current.provider.fields.is_empty() {
+                    form method="post" {
+                        input type="hidden" name="_action" value=(SAVE);
+                        input type="hidden" name=(PROVIDER) value=(current.name);
+                        s-stack gap="base" {
+                            @for (name, config_field) in &current.provider.fields {
+                                @let input = format!("{CONFIG}{name}");
+                                @let saved = ui::config_value(current.config.get(name));
+                                (ui::config_field(
+                                    &input,
+                                    config_field,
+                                    saving.value_or(&input, &saved),
+                                    current.has_saved_value(name),
+                                    saving.error(&input),
+                                ))
+                            }
+                            s-box {
+                                s-button type="submit" variant="primary" { "Save" }
+                            }
                         }
                     }
                 }

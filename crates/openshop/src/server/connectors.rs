@@ -9,15 +9,20 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 
 use crate::app::OpenShop;
+use crate::engine::step::error_message;
+use crate::locked;
 use crate::runtime::context_logger::ContextLogger;
 use crate::runtime::logger;
+use crate::server::api::providers::{ProviderOwner, stored_config};
+use crate::server::provider_callbacks::{CallbackFailure, LoadFailure, run_callback};
 use crate::server::shop_domain::normalize_shop_domain;
 use crate::server::shopify_apps::ResolvedShopifyApp;
 use crate::shopify::client::ShopifyClient;
 use crate::shopify::client_credentials::Grant;
-use crate::types::{ProviderCall, RouteShopContext, RouteShopInput};
+use crate::types::{JsonMap, Provider, ProviderCall, ProviderLoaderContext, RouteShopContext, RouteShopInput};
 
 pub type ConnectorMethod = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 
@@ -43,26 +48,36 @@ impl Connector {
     }
 }
 
+/// A load of a connector, which the calls made meanwhile wait for and share,
+/// its failure included.
+type Load = OnceCell<Result<Connector, LoadFailure>>;
+
+/// The connectors loaded, or being loaded. A load that fails is removed before
+/// it ends: the calls made from then on start another one.
+type LoadedConnectors = IndexMap<String, Arc<Load>>;
+
 /// Where the connectors of a [`Connectors`] come from.
 enum Source {
     /// Given as they are, such as the fakes of a test.
     Ready(IndexMap<String, Connector>),
-    /// Built from the configuration a shop saved, at the first call, and
-    /// again after [`Connectors::forget_loaded`].
+    /// Each built from the configuration a shop saved, or its loader gives,
+    /// at the first call of the provider, and again after
+    /// [`Connectors::forget_loaded`].
     Shop {
         app: OpenShop,
         shop: String,
         shopify_app: String,
-        loaded: Mutex<Option<Arc<IndexMap<String, Connector>>>>,
+        loaded: Mutex<LoadedConnectors>,
     },
 }
 
 /// The providers of an application for one shop, keyed by provider name.
 ///
 /// The connectors of a context read nothing until a method is called: the
-/// configuration the shop saved is then loaded once and kept, until the
-/// context saves or removes one with
-/// [`config_of`](crate::providers::ProviderStore).
+/// configuration of that provider, the one the shop saved or the one its
+/// loader gives, is then loaded once and kept, until the context saves or
+/// removes one with [`config_of`](crate::providers::ProviderStore). The other
+/// providers are not loaded.
 #[derive(Clone)]
 pub struct Connectors {
     source: Arc<Source>,
@@ -83,7 +98,7 @@ impl Connectors {
                 app: app.clone(),
                 shop: shop.into(),
                 shopify_app: shopify_app.into(),
-                loaded: Mutex::new(None),
+                loaded: Mutex::default(),
             }),
         }
     }
@@ -97,25 +112,36 @@ impl Connectors {
                 shopify_app,
                 loaded,
             } => {
-                let cached = loaded.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-                let connectors = match cached {
-                    Some(connectors) => connectors,
-                    None => {
-                        let connectors = Arc::new(load_connectors(app, shop, shopify_app).await?);
-                        *loaded.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(connectors.clone());
-                        connectors
-                    }
+                let Some(definition) = app.config().providers.get(provider) else {
+                    return Ok(None);
                 };
-                Ok(connectors.get(provider).cloned())
+                let cell = locked(loaded).entry(provider.to_string()).or_default().clone();
+                let owner = ProviderOwner { shop, shopify_app };
+                let load = async || {
+                    let result = load_connector(app, owner, provider, definition).await;
+                    if result.is_err() {
+                        let mut loaded = locked(loaded);
+                        // Not the load another call started since this one was forgotten.
+                        if loaded.get(provider).is_some_and(|current| Arc::ptr_eq(current, &cell)) {
+                            loaded.shift_remove(provider);
+                        }
+                    }
+                    result
+                };
+                match cell.get_or_init(load).await {
+                    Ok(connector) => Ok(Some(connector.clone())),
+                    Err(failure) => Err(failure.clone().into_error()),
+                }
             }
         }
     }
 
-    /// Forgets the configuration loaded for the shop: the next call reads the
-    /// one saved since. Connectors given as they are keep them.
-    pub(crate) fn forget_loaded(&self) {
+    /// Forgets the configuration loaded for `provider`, and for it alone: its
+    /// next call reads the one saved since. Connectors given as they are keep
+    /// them.
+    pub(crate) fn forget_loaded(&self, provider: &str) {
         if let Source::Shop { loaded, .. } = &*self.source {
-            *loaded.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            locked(loaded).shift_remove(provider);
         }
     }
 
@@ -162,41 +188,59 @@ impl Connectors {
     }
 }
 
-/// The connectors of every provider, each method bound to the configuration the shop saved.
-async fn load_connectors(app: &OpenShop, shop: &str, shopify_app: &str) -> Result<IndexMap<String, Connector>> {
-    let providers = &app.config().providers;
-    let mut connectors = IndexMap::new();
-    if providers.is_empty() {
-        return Ok(connectors);
-    }
+/// The configuration the checker and the methods of a provider receive: what
+/// its loader returns, or `stored`, the one the shop saved, decrypted.
+pub(crate) async fn effective_config(
+    app: &OpenShop,
+    owner: ProviderOwner<'_>,
+    name: &str,
+    provider: &Provider,
+    stored: JsonMap,
+) -> Result<JsonMap, CallbackFailure> {
+    let Some(loader) = &provider.loader else {
+        return Ok(stored);
+    };
+    let context = ProviderLoaderContext {
+        provider: name.to_string(),
+        shop: owner.shop.to_string(),
+        shopify_app: owner.shopify_app.to_string(),
+        db: app.db().clone(),
+        stored,
+        app: app.clone(),
+    };
+    run_callback("loader", owner, || loader(context)).await
+}
 
-    let stored: Vec<(String, Option<Value>)> =
-        sqlx::query_as("SELECT provider_name, config FROM provider_configs WHERE app_handle = $1 AND shop = $2")
-            .bind(shopify_app)
-            .bind(shop)
-            .fetch_all(app.db())
-            .await?;
+/// The connector of one provider, its methods bound to its configuration.
+async fn load_connector(
+    app: &OpenShop,
+    owner: ProviderOwner<'_>,
+    name: &str,
+    provider: &Provider,
+) -> Result<Connector, LoadFailure> {
+    // Failures of the framework: the database, or the encryption key.
+    let internal = |error: anyhow::Error| LoadFailure::Internal(error_message(&error));
+    let row = stored_config(app, owner, name)
+        .await
+        .map_err(|error| internal(error.into()))?;
+    let stored = app
+        .crypto()
+        .decrypt_config(row.as_ref().and_then(|row| row.config.as_ref()))
+        .map_err(internal)?;
+    let config = effective_config(app, owner, name, provider, stored)
+        .await
+        .map_err(|failure| LoadFailure::of_loader(name, &failure))?;
 
-    for (name, provider) in providers {
-        let stored_config = stored
-            .iter()
-            .find(|(provider_name, _)| provider_name == name)
-            .and_then(|(_, config)| config.as_ref());
-        let provider_config = app.crypto().decrypt_config(stored_config)?;
-
-        let mut methods = IndexMap::new();
-        for (method_name, method) in &provider.methods {
-            let method = method.clone();
-            let provider_config = provider_config.clone();
-            methods.insert(
-                method_name.clone(),
-                Arc::new(move |args| method(provider_config.clone(), args)) as ConnectorMethod,
-            );
-        }
-        connectors.insert(name.clone(), Connector::new(methods));
-    }
-
-    Ok(connectors)
+    let methods = provider
+        .methods
+        .iter()
+        .map(|(method_name, method)| {
+            let (method, config) = (method.clone(), config.clone());
+            let bound: ConnectorMethod = Arc::new(move |args| method(config.clone(), args));
+            (method_name.clone(), bound)
+        })
+        .collect();
+    Ok(Connector::new(methods))
 }
 
 /// Whether `shop` has the Shopify app `shopify_app` installed, with an access

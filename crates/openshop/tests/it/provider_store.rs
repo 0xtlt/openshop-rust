@@ -230,7 +230,7 @@ async fn the_check_runs_the_checker_and_keeps_its_answer(ctx: &TestContext) {
     let Check::Failed(message) = store.check().await.unwrap() else {
         panic!("answered");
     };
-    assert_eq!(message, "checker panicked");
+    assert!(message.starts_with("checker panicked (error id "), "{message}");
     assert_eq!(store.status().await.unwrap().last_check_ok, Some(true));
 
     // A provider without a checker cannot be checked.

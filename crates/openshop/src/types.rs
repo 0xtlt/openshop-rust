@@ -21,7 +21,9 @@ use crate::app::OpenShop;
 use crate::engine::step::StepExecutor;
 use crate::runtime::context_logger::ContextLogger;
 use crate::runtime::flow_logger::FlowLogger;
+use crate::runtime::private_panics;
 use crate::server::connectors::Connectors;
+use crate::server::http::public_error;
 use crate::shopify::client::ShopifyClient;
 
 pub use crate::admin_paths::{
@@ -208,6 +210,58 @@ pub type ProviderMethod = Arc<dyn Fn(JsonMap, Value) -> BoxFuture<'static, Resul
 pub type ProviderChecker = Arc<dyn Fn(JsonMap) -> BoxFuture<'static, Result<bool>> + Send + Sync>;
 /// Reshapes submitted provider data before validation. Must return a JSON object.
 pub type ProviderTransformer = Arc<dyn Fn(JsonMap) -> Value + Send + Sync>;
+/// Produces the configuration the checker and the methods of a provider
+/// receive, instead of the one the shop saved.
+pub type ProviderLoader = Arc<dyn Fn(ProviderLoaderContext) -> BoxFuture<'static, Result<JsonMap>> + Send + Sync>;
+
+/// What the loader of a provider receives: the shop the provider is called
+/// for, and what that shop saved for it.
+#[derive(Clone)]
+pub struct ProviderLoaderContext {
+    /// The key the provider is registered under.
+    pub provider: String,
+    pub shop: String,
+    pub shopify_app: String,
+    pub db: PgPool,
+    /// What the shop saved for the provider, decrypted, passwords included:
+    /// empty when it saved nothing. What the loader returns is not merged
+    /// with it.
+    pub stored: JsonMap,
+    pub app: OpenShop,
+}
+
+impl ProviderLoaderContext {
+    /// The value the shop saved under `key` (`accountId`): an `Option` for a
+    /// field it may leave blank. The error names the field and never quotes
+    /// what is saved.
+    pub fn stored_field<T: DeserializeOwned>(&self, key: &str) -> Result<T> {
+        let value = self.stored.get(key).cloned().unwrap_or(Value::Null);
+        let missing = value.is_null();
+        serde_json::from_value(value).map_err(|_| {
+            let problem = if missing {
+                missing_field(key)
+            } else {
+                unexpected_field(key)
+            };
+            public_error(format!(
+                "Invalid configuration for provider \"{}\": {problem}",
+                self.provider
+            ))
+        })
+    }
+}
+
+/// Without the stored values, which can be credentials.
+impl fmt::Debug for ProviderLoaderContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderLoaderContext")
+            .field("provider", &self.provider)
+            .field("shop", &self.shop)
+            .field("shopify_app", &self.shopify_app)
+            .finish_non_exhaustive()
+    }
+}
 
 /// A typed reference to a provider method: the provider it belongs to, its
 /// name, and the types of its arguments (`A`) and of its result (`R`).
@@ -274,18 +328,24 @@ impl<A, R> fmt::Debug for ProviderCall<A, R> {
 /// The saved configuration of a provider as a struct: its fields are the
 /// fields of the configuration form. Implemented by `#[derive(ProviderConfig)]`.
 pub trait ProviderConfig: Sized {
-    /// The name of each field of the struct and the key it is saved under,
-    /// in the order of the struct: `("api_url", "apiUrl")`.
+    /// The name of each field of the form and the key it is saved under, in
+    /// the order of the struct: `("api_url", "apiUrl")`.
     const FIELD_KEYS: &'static [(&'static str, &'static str)];
+
+    /// The keys of the `#[field(dynamic)]`s: only the `#[loader]` of the
+    /// provider gives them a value, and they are neither in the form nor saved.
+    const DYNAMIC_KEYS: &'static [&'static str] = &[];
 
     /// The fields of the form, in the order of the struct.
     fn fields() -> Fields;
 
-    /// Reads a saved configuration. The error names the field that does not fit.
+    /// Reads a saved configuration. The error names the field that does not
+    /// fit, and does not quote its value.
     fn from_config(config: JsonMap) -> std::result::Result<Self, String>;
 
-    /// The configuration as it is saved: each field under its key.
-    fn to_config(&self) -> JsonMap;
+    /// The configuration as it is saved: each field under its key. The error
+    /// names the field that could not be serialized.
+    fn to_config(&self) -> Result<JsonMap>;
 }
 
 /// A Rust type a field of a provider configuration can have.
@@ -351,13 +411,21 @@ impl<T: ProviderField> ProviderField for Option<T> {
 pub fn provider_field_value<T: DeserializeOwned>(config: &mut JsonMap, key: &str) -> std::result::Result<T, String> {
     let value = config.remove(key).unwrap_or(Value::Null);
     let missing = value.is_null();
-    serde_json::from_value(value).map_err(|error| {
+    serde_json::from_value(value).map_err(|_| {
         if missing {
-            format!("missing field `{key}`")
+            missing_field(key)
         } else {
-            format!("field `{key}`: {error}")
+            unexpected_field(key)
         }
     })
+}
+
+/// The value of a field as it is kept in a configuration. The error names the
+/// field and never quotes what its `Serialize` says. Used by the code
+/// `#[derive(ProviderConfig)]` generates.
+#[doc(hidden)]
+pub fn provider_field_to_value<T: Serialize>(value: &T, key: &str) -> Result<Value> {
+    serde_json::to_value(value).map_err(|_| public_error(format!("field `{key}` could not be serialized")))
 }
 
 /// What a provider method returns: a `Result` whose error converts to
@@ -380,17 +448,51 @@ impl<T, E: Into<anyhow::Error>> MethodResult for std::result::Result<T, E> {
     }
 }
 
-/// The stored configuration of a provider as the type its methods expect.
-fn typed_provider_config<C: DeserializeOwned>(provider: &str, config: JsonMap) -> Result<C> {
-    serde_json::from_value(Value::Object(config)).map_err(|error| {
-        let message = format!("Invalid configuration for provider \"{provider}\": {error}");
-        // A missing field names the field and nothing else; any other serde
-        // error quotes the stored value, which can be a credential.
-        if error.to_string().starts_with("missing field") {
-            crate::server::http::public_error(message)
-        } else {
-            anyhow!(message)
-        }
+/// What is wrong with a field, told by its key and never by its value.
+fn missing_field(key: &str) -> String {
+    format!("missing field `{key}`")
+}
+
+fn unexpected_field(key: &str) -> String {
+    format!("field `{key}` does not have the expected type")
+}
+
+/// The configuration of the provider does not fit the type its methods
+/// expect, for a reason that cannot be told without quoting it.
+#[derive(Debug)]
+pub(crate) struct InvalidProviderConfig(String);
+
+impl fmt::Display for InvalidProviderConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Invalid configuration for provider \"{}\": it does not have the expected type",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidProviderConfig {}
+
+/// The configuration of a provider as the type its methods expect. `fields`
+/// are the keys of its form.
+///
+/// The error of a `Deserialize` can quote the configuration in any way, and
+/// is never shown: it only selects which of the problems the form can have is
+/// told.
+fn typed_provider_config<C: DeserializeOwned>(provider: &str, fields: &[String], config: JsonMap) -> Result<C> {
+    let read = || serde_json::from_value(Value::Object(config)).map_err(|error: serde_json::Error| error.to_string());
+    let problem = match private_panics::run_sync(read) {
+        Ok(Ok(config)) => return Ok(config),
+        Ok(Err(error)) => fields
+            .iter()
+            .flat_map(|key| [missing_field(key), unexpected_field(key)])
+            .find(|problem| *problem == error),
+        Err(_) => None,
+    };
+    Err(match problem {
+        Some(problem) => public_error(format!("Invalid configuration for provider \"{provider}\": {problem}")),
+        None => InvalidProviderConfig(provider.to_string()).into(),
     })
 }
 
@@ -406,6 +508,7 @@ pub struct Provider {
     pub fields: Fields,
     pub transformer: Option<ProviderTransformer>,
     pub checker: Option<ProviderChecker>,
+    pub loader: Option<ProviderLoader>,
     pub methods: IndexMap<String, ProviderMethod>,
     /// Provider and method named by each call registered with [`Provider::handle`].
     pub(crate) typed_calls: Vec<(&'static str, &'static str)>,
@@ -418,6 +521,7 @@ impl Provider {
             fields: IndexMap::new(),
             transformer: None,
             checker: None,
+            loader: None,
             methods: IndexMap::new(),
             typed_calls: Vec::new(),
         }
@@ -426,6 +530,11 @@ impl Provider {
     pub fn field(mut self, name: impl Into<String>, field: Field) -> Self {
         self.fields.insert(name.into(), field);
         self
+    }
+
+    /// The keys the form has so far: what an error about a configuration may name.
+    fn field_keys(&self) -> Vec<String> {
+        self.fields.keys().cloned().collect()
     }
 
     /// Adds several fields, such as those of a [`ProviderConfig`] struct.
@@ -456,10 +565,43 @@ impl Provider {
         Fut: Future<Output = Result<bool>> + Send + 'static,
     {
         let provider = self.name.clone();
+        let fields = self.field_keys();
         self.checker(move |config| {
-            let check = typed_provider_config(&provider, config).map(&checker);
+            let check = typed_provider_config(&provider, &fields, config).map(&checker);
             async move { check?.await }
         })
+    }
+
+    /// Loads the configuration the checker and the methods receive from
+    /// elsewhere, such as a vault or an API, instead of using the one the shop
+    /// saved, which the loader reads in [`stored`](ProviderLoaderContext::stored).
+    ///
+    /// Run at the first call of a method of the provider in a context, whose
+    /// connectors keep the result, and at each connection check. The result
+    /// stays in memory: it is never saved, nor shown.
+    ///
+    /// ```
+    /// use openshop::builder::{Field, Provider};
+    /// use openshop::json;
+    ///
+    /// # async fn token_of(_account: &str) -> openshop::Result<String> { Ok(String::new()) }
+    /// Provider::new("erp")
+    ///     .field("account", Field::text("Account"))
+    ///     .loader(|ctx| async move {
+    ///         let account: String = ctx.stored_field("account")?;
+    ///         let mut config = ctx.stored;
+    ///         config.insert("token".to_string(), json!(token_of(&account).await?));
+    ///         Ok(config)
+    ///     })
+    ///     .method("ping", |config, _| async move { Ok(json!(config.contains_key("token"))) });
+    /// ```
+    pub fn loader<F, Fut>(mut self, loader: F) -> Self
+    where
+        F: Fn(ProviderLoaderContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<JsonMap>> + Send + 'static,
+    {
+        self.loader = Some(Arc::new(move |ctx| Box::pin(loader(ctx))));
+        self
     }
 
     /// Registers a method taking the shop configuration and raw JSON arguments.
@@ -496,7 +638,8 @@ impl Provider {
     ///
     /// `C` is any `serde` type matching the fields of the provider. Name its
     /// fields after them, usually with `#[serde(rename_all = "camelCase")]`, and
-    /// use `Option` for optional fields.
+    /// use `Option` for optional fields. Add the fields first: an error about a
+    /// configuration that does not fit names those the provider has here.
     pub fn handle<C, A, R, F, Fut>(mut self, call: ProviderCall<A, R>, method: F) -> Self
     where
         C: DeserializeOwned + Send + 'static,
@@ -508,8 +651,9 @@ impl Provider {
         let (provider, name) = (call.provider(), call.method());
         self.typed_calls.push((provider, name));
         let label = format!("{provider}.{name}");
+        let fields = self.field_keys();
         self.method(name, move |config, args| {
-            let call = typed_provider_config(provider, config)
+            let call = typed_provider_config(provider, &fields, config)
                 .and_then(|config| Ok(method(config, typed_arguments(&label, args)?)));
             async move { Ok(serde_json::to_value(call?.await?)?) }
         })
@@ -562,6 +706,20 @@ pub trait ShopScope {
     /// `admin_origin` of the [Shopify endpoints](crate::ShopifyEndpoints::admin_url).
     fn admin_url(&self, path: &str) -> String {
         self.app().shopify_endpoints().admin_url(self.shop(), path)
+    }
+}
+
+impl ShopScope for ProviderLoaderContext {
+    fn shop(&self) -> &str {
+        &self.shop
+    }
+
+    fn shopify_app(&self) -> &str {
+        &self.shopify_app
+    }
+
+    fn app(&self) -> &OpenShop {
+        &self.app
     }
 }
 

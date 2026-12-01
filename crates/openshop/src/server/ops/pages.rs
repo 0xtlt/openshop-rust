@@ -20,7 +20,8 @@ use crate::app::OpenShop;
 use crate::db::{FlowRun, Installation, LogRow, StepResult};
 use crate::engine::scheduler::next_occurrence;
 use crate::server::http::{ApiResult, escape, parse_query};
-use crate::types::{ALL_RUN_STATUSES, CronShops};
+use crate::server::provider_config::provider_config_is_complete;
+use crate::types::{ALL_RUN_STATUSES, CronShops, JsonMap};
 
 const LOG_LEVELS: [&str; 3] = ["error", "warn", "info"];
 /// Rows of a list of the overview, and of the page of a shop.
@@ -900,10 +901,10 @@ pub(super) async fn shop(
         .flat_map(|installation| {
             app.config()
                 .providers
-                .keys()
-                .map(move |provider| (installation, provider))
+                .iter()
+                .map(move |(provider, definition)| (installation, provider, definition))
         })
-        .map(|(installation, provider)| {
+        .map(|(installation, provider, definition)| {
             let saved = saved
                 .iter()
                 .find(|state| state.app_handle == installation.app_handle && &state.provider_name == provider);
@@ -912,6 +913,12 @@ pub(super) async fn shop(
                 cells.push(escape(&installation.app_handle).into());
             }
             cells.extend(match saved {
+                // The loader of the provider needs nothing from the shop.
+                None if definition.loader.is_some() && provider_config_is_complete(definition, &JsonMap::new()) => [
+                    status_as("pending", "never checked").into(),
+                    muted("—").into(),
+                    muted("—").into(),
+                ],
                 None => [status("not configured").into(), muted("—").into(), muted("—").into()],
                 Some(state) => [
                     match state.last_check_ok {
@@ -921,7 +928,7 @@ pub(super) async fn shop(
                     }
                     .into(),
                     full_time(state.last_checked_at.as_ref()).into(),
-                    full_time(Some(&state.updated_at)).into(),
+                    full_time(state.saved_at.as_ref()).into(),
                 ],
             } as [Cell; 3]);
             row(cells)

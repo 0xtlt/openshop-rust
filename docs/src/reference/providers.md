@@ -76,6 +76,7 @@ attribute:
 | `label = "API URL"` | The label of the input. Left out, the field is labeled after its name: `batch_size` is `Batch size`. |
 | `placeholder = "https://…"` | |
 | `description = "Found in your dashboard."` | Help text shown below the input, to give context or instructions. |
+| `dynamic` | Given by the [loader](#loader): not in the form, and never saved. Its type is any that implements `Serialize` and `Deserialize`, and `name` is its only other option. |
 | `password` | A secret: never returned by the Admin API, and kept when the form is saved without it. |
 | `select("Europe" = "eu", "United States" = "us")` | A list of choices, each a label and the value saved. |
 | `url` | The value must be an absolute `http` or `https` URL. |
@@ -107,6 +108,7 @@ shop the method runs for.
 | --- | --- |
 | `pub async fn name(&self, …) -> Result<T>` | A method of the provider. Its arguments and `T` travel as JSON: they implement `Serialize` and `Deserialize`. Arguments are taken by value. The error type is anything that converts to `anyhow::Error`. |
 | `#[checker] async fn check(&self) -> Result<bool>` | The [connection check](#checker) of the admin. At most one. |
+| `#[loader] async fn load(ctx: ProviderLoaderContext) -> Result<Self>` | The [loader](#loader), which gives the configuration. At most one. The argument may be left out. |
 | A private method, a function without `&self` | An ordinary helper, not part of the provider. |
 
 The block keeps its methods: on a value, `warehouse.push(orders).await` runs
@@ -166,6 +168,103 @@ with `APP.builder()?.provider(warehouse())`. It is stored under
 `provider.name`; `.provider_as(key, provider)` uses another key. The sections
 below describe this form: [field definitions](#field-definitions),
 [methods](#methods-and-connectors) and [typed calls](#typed-calls).
+
+## Loader
+
+A loader gives the configuration a provider runs with, from elsewhere than the
+form: a secrets vault, the API of the service, a table of the application. The
+checker and the methods receive what it returns instead of what the shop saved.
+
+```rust,ignore
+use openshop::prelude::*;
+
+#[derive(ProviderConfig)]
+pub struct Erp {
+    /// Saved by the merchant, as any field.
+    #[field(label = "Account", non_empty)]
+    account_id: String,
+    /// Given by the loader: not in the form, never saved.
+    #[field(dynamic)]
+    token: String,
+}
+
+#[provider]
+impl Erp {
+    #[loader]
+    async fn load(ctx: ProviderLoaderContext) -> Result<Self> {
+        let account_id: String = ctx.stored_field("accountId")?;
+        let token = fetch_token(&ctx.shop, &account_id).await?;
+        Ok(Self { account_id, token })
+    }
+
+    #[checker]
+    async fn check(&self) -> Result<bool> {
+        Ok(!self.token.is_empty())
+    }
+
+    pub async fn push(&self, orders: Vec<String>) -> Result<usize> {
+        // Call the ERP with `self.token`.
+        Ok(orders.len())
+    }
+}
+```
+
+A `#[field(dynamic)]` in a provider without a `#[loader]` does not compile.
+Without a struct, `.loader(…)` takes a
+`Fn(ProviderLoaderContext) -> impl Future<Output = Result<JsonMap>>`:
+
+```rust,ignore
+Provider::new("erp")
+    .field("accountId", Field::text("Account"))
+    .loader(|ctx| async move {
+        let account_id: String = ctx.stored_field("accountId")?;
+        let mut config = ctx.stored;
+        config.insert("token".to_string(), json!(fetch_token(&ctx.shop, &account_id).await?));
+        Ok(config)
+    })
+```
+
+The result replaces the saved configuration as a whole: it is not merged with
+it, hence `ctx.stored` above.
+
+| `ProviderLoaderContext` | |
+| --- | --- |
+| `provider` | The key the provider is registered under. |
+| `shop`, `shopify_app` | The shop the provider is called for, and the Shopify app that serves it. |
+| `db`, `app` | The database, and the application. The context is a `ShopScope`, as those of the handlers are. |
+| `stored` | What the shop saved, decrypted, passwords included; empty when it saved nothing. |
+| `stored_field::<T>(key)` | A value of `stored`, by its key; an `Option` for a field that may be left blank. A missing one fails with `Invalid configuration for provider "erp": missing field `accountId``, and no error quotes the value. |
+
+When it runs:
+
+- At the first call of a method of that provider in a context. The connectors
+  of the context keep the result, and calls made at the same time share one
+  run, its failure included. The other providers are not loaded. A failure is
+  not kept: the next call runs the loader again.
+- At each connection check, within its 10 seconds.
+- Never to show a page or a status, nor for a method a test fakes.
+
+An execution of a flow keeps the credentials it loaded until it ends or sleeps,
+so they must outlive it. Nothing is kept between two contexts: a loader that calls a slow
+or rate limited API caches its answers itself.
+
+The result stays in memory: it is never written to the database, nor returned
+by the Admin API or a page. When the loader fails in a call, the caller
+receives `Loading the configuration of provider "erp" failed: …` with the text
+of a `PublicError`; of any other error, the caller receives an id, since the
+error of a run is saved and shown in the admin. The same rule applies to the
+[check](#checker). The logs and Sentry get that id and the category of the
+error (`http`, `database`, `shopify`, `timeout`, `json`, `io`,
+`configuration` or `error`), never its text, which can hold a credential. A panic
+is logged by the place it happened at, without its message, unless it is in a task the loader spawned, and the
+caller reads `loader panicked` and the id. Log in the
+loader what helps to diagnose it, or return a `PublicError`. A value of the
+struct that cannot be serialized fails the load, with the name of its field.
+
+The providers page shows the form of the fields that are not `dynamic`, and no
+form when there are none. A provider with a loader and no required field is
+configured as it is. Its last check is kept even when nothing is saved, in a
+row of `provider_configs` whose `config` is null.
 
 ## Field definitions
 
@@ -341,7 +440,7 @@ removes the page and `/api/providers`.
 
 | Call | Does |
 | --- | --- |
-| `.status()` | A `ProviderStatus`: `saved`, `configured`, `values` (passwords left out), `saved_secrets` (the password fields that have a value), `last_checked_at`, `last_check_ok`. `status.value("api_url")` and `status.has_secret("api_key")` read it. |
+| `.status()` | A `ProviderStatus`: `saved`, `configured`, `values` (passwords left out), `saved_secrets` (the password fields that have a value), `dynamic` (it has a [loader](#loader)), `last_checked_at`, `last_check_ok`. `status.value("api_url")` and `status.has_secret("api_key")` read it. |
 | `.save(Warehouse { … })` | Saves the struct as a whole: an empty password is no password. |
 | `.save_form(&values)` | Saves the values of a form, any struct or map that serializes to them, such as the `#[input]` of an action: a password left blank keeps the one saved, as on the page. |
 | `.check()` | Runs the [checker](#checker) and keeps its answer: `Check::Ok`, `Check::Refused` when it answers `false`, `Check::Failed(message)` when it fails, panics or takes longer than 10 seconds. Fails when the provider has no checker. |
@@ -446,7 +545,8 @@ several arguments. An unregistered provider fails with
 `Unknown provider method "<name>"`.
 
 The connectors of a context read nothing when the context is built: the
-configuration the shop saved for the app is loaded at the first call, once,
+configuration of a provider, the one the shop saved for the app or the one its
+[loader](#loader) gives, is loaded at the first call of that provider, once,
 and kept. A shop without a saved configuration gets an empty object. The
 checker is not run before a method call.
 
@@ -548,7 +648,9 @@ What is and is not checked:
   config, is only known when the call happens. A config that does not fit `C`,
   such as the empty object of a shop that saved nothing, fails with
   `Invalid configuration for provider "warehouse": missing field `apiUrl``
-  before the method runs.
+  before the method runs. Only the fields the provider has when `.handle` is
+  called are named, and no value is quoted: any other error is
+  `it does not have the expected type`.
 
 A typed call is still an ordinary method. `connectors.call("warehouse", "push", …)`
 reaches it, with arguments that do not deserialize refused as
@@ -564,12 +666,13 @@ of a fake without a rule, fails with
 `.typed_checker(…)` takes the config as a [typed value](#typed-calls) instead,
 and answers with an error when the saved config does not fit the type. The
 admin check endpoint saves `lastCheckedAt` and `lastCheckOk` only when a config
-row already exists. A checker error produces `{ ok: false, error }` with HTTP
+row already exists or the provider has a [loader](#loader), and the
+configuration was not saved or removed while the check ran. A checker error produces `{ ok: false, error }` with HTTP
 500. Only an error written for the client is shown: return
 `PublicError::new("API key rejected")` (`Err(PublicError::new(…).into())`, or
 `bail!(PublicError::new(…))`). Any other error, such as a `reqwest` error whose
-message holds the URL, or a decoding error that quotes a stored value, is
-logged under an id, and the response has `error: "Error: Internal error (error
+message holds the URL, is logged under an id by its category, without its
+text, as that of a [loader](#loader) is, and the response has `error: "Error: Internal error (error
 id <id>)"` and `errorId` instead of its text. A checker that takes longer than 10 seconds produces
 `{ ok: false, error }` with HTTP 504. Returning `false` produces `{ ok: false }`
 with HTTP 200. A provider

@@ -139,7 +139,7 @@ fn a_field_value_is_taken_out_of_the_configuration() {
         "missing field `empty`"
     );
     let error = provider_field_value::<u32>(&mut config, "count").unwrap_err();
-    assert!(error.starts_with("field `count`: "), "{error}");
+    assert_eq!(error, "field `count` does not have the expected type");
     // An optional field reads a missing value as `None`.
     assert_eq!(
         provider_field_value::<Option<u32>>(&mut config, "absent").unwrap(),

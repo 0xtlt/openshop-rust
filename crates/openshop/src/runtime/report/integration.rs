@@ -13,6 +13,7 @@ use sentry::protocol::{Context, Event, Map, Request, Value};
 use sentry::{ClientOptions, Hub, Integration};
 use uuid::Uuid;
 
+use crate::runtime::private_panics::is_private;
 use crate::runtime::redact::is_secret_name;
 
 /// The integration of the framework, part of every client it starts.
@@ -36,6 +37,13 @@ impl Integration for Reports {
     }
 
     fn process_event(&self, mut event: Event<'static>, _options: &ClientOptions) -> Option<Event<'static>> {
+        // The panic of a provider, reported by a hook that comes before the
+        // one that keeps it private.
+        if is_private() && std::thread::panicking() {
+            for exception in &mut event.exception {
+                exception.value = Some("A provider panicked".to_string());
+            }
+        }
         scrub_event(&mut event);
         Some(event)
     }
@@ -214,6 +222,10 @@ pub(super) fn take_held() -> Option<Event<'static>> {
 /// catches the panics of flows and handlers and goes on: a thread of the
 /// runtime must not wait on Sentry each time one of them panics.
 fn report_panic(info: &PanicHookInfo<'_>) {
+    // What it says can be a credential; what it becomes is reported.
+    if is_private() {
+        return;
+    }
     let Some(hub) = reporting_hub() else { return };
     // A client the application gave the hook of the SDK reports with that one.
     if !hub.with_integration(|_: &Reports| true) || hub.with_integration(|_: &PanicIntegration| true) {

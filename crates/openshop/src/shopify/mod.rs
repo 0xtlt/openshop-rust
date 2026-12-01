@@ -15,6 +15,7 @@ pub use partner::{PartnerApi, PartnerApiClient};
 /// Not the [`RetryPolicy`](crate::RetryPolicy) of a flow run.
 pub use shopify_api::RetryPolicy;
 pub use shopify_api::{ApiVersion, IntoVariable, Operation, Page};
+pub(crate) use unavailable::safe_shop_unavailable;
 pub use unavailable::{ShopUnavailable, shop_unavailable};
 
 /// A Shopify app and a shop, what the process keeps its tokens and clients by.

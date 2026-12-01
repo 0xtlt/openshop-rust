@@ -508,13 +508,16 @@ pub(super) struct ProviderState {
     pub provider_name: String,
     pub last_checked_at: Option<Timestamp>,
     pub last_check_ok: Option<bool>,
-    pub updated_at: Timestamp,
+    /// When a configuration was saved: none for the row of a dynamic provider
+    /// that holds its last check alone.
+    pub saved_at: Option<Timestamp>,
 }
 
 pub(super) async fn providers_of(db: &PgPool, shop: &str) -> Result<Vec<ProviderState>> {
     let mut tx = bounded(db).await?;
     Ok(sqlx::query_as(
-        "SELECT app_handle, provider_name, last_checked_at, last_check_ok, updated_at \
+        "SELECT app_handle, provider_name, last_checked_at, last_check_ok, \
+         CASE WHEN config IS NOT NULL THEN updated_at END AS saved_at \
          FROM provider_configs WHERE shop = $1 ORDER BY app_handle, provider_name",
     )
     .bind(shop)

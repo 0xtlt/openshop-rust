@@ -77,8 +77,13 @@ pub enum Check {
 pub struct ProviderStatus {
     /// A configuration is saved.
     pub saved: bool,
-    /// Every required field has a value.
+    /// Every required field has a value: so has a dynamic provider without
+    /// any, whether something is saved or not.
     pub configured: bool,
+    /// The provider has a `#[loader]`, which gives its configuration. What it
+    /// returns is never in a status.
+    #[serde(default)]
+    pub dynamic: bool,
     /// The values saved, by field name; a password never is.
     pub values: JsonMap,
     /// The password fields that have a value saved.
@@ -139,7 +144,12 @@ impl<P: ProviderConfig> ProviderStore<P> {
     pub async fn status(&self) -> Result<ProviderStatus> {
         let provider = self.provider()?;
         let Some(stored) = stored_config(&self.app, self.owner(), self.name).await? else {
-            return Ok(ProviderStatus::default());
+            let dynamic = provider.loader.is_some();
+            return Ok(ProviderStatus {
+                configured: dynamic && provider_config_is_complete(provider, &JsonMap::new()),
+                dynamic,
+                ..ProviderStatus::default()
+            });
         };
         let config = self.app.crypto().decrypt_config(stored.config.as_ref())?;
         let values = public_provider_config(provider, &config)
@@ -155,8 +165,10 @@ impl<P: ProviderConfig> ProviderStore<P> {
             .map(|(key, _)| field_name::<P>(key).to_string())
             .collect();
         Ok(ProviderStatus {
-            saved: true,
+            // The row of a dynamic provider can hold its last check alone.
+            saved: stored.config.is_some() || provider.loader.is_none(),
             configured: provider_config_is_complete(provider, &config),
+            dynamic: provider.loader.is_some(),
             values,
             saved_secrets,
             last_checked_at: stored.last_checked_at,
@@ -167,7 +179,7 @@ impl<P: ProviderConfig> ProviderStore<P> {
     /// Saves `config` as a whole, passwords included: an empty password is no
     /// password. Validated with the rules of the `#[field]`s, then encrypted.
     pub async fn save(&self, config: P) -> Result<Saved> {
-        let config = Value::Object(config.to_config());
+        let config = Value::Object(config.to_config()?);
         self.save_raw(&config, BlankPassword::IsBlank).await
     }
 
@@ -203,8 +215,9 @@ impl<P: ProviderConfig> ProviderStore<P> {
         Ok(saved)
     }
 
-    /// Runs the `#[checker]` of the provider with the configuration saved, and
-    /// keeps what it answered. Fails when the provider has no checker.
+    /// Runs the `#[checker]` of the provider with the configuration saved, or
+    /// the one its `#[loader]` gives, and keeps what it answered unless the
+    /// configuration changed meanwhile. Fails when the provider has no checker.
     pub async fn check(&self) -> Result<Check> {
         self.provider()?;
         let outcome = check_provider_connection(&self.app, self.owner(), self.name).await?;
@@ -230,7 +243,7 @@ impl<P: ProviderConfig> ProviderStore<P> {
 
     fn forget_loaded(&self) {
         if let Some(connectors) = &self.connectors {
-            connectors.forget_loaded();
+            connectors.forget_loaded(self.name);
         }
     }
 }

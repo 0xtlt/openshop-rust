@@ -1,4 +1,3 @@
-use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use axum::Router;
@@ -6,15 +5,14 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
-use futures::FutureExt;
 use serde_json::{Value, json};
 
 use crate::app::OpenShop;
 use crate::db::schema::ProviderConfigRow;
 use crate::runtime::time::to_iso;
-use crate::server::http::{
-    ApiResult, ClientError, client_error, json_error, json_object_body, json_response, public_error,
-};
+use crate::server::connectors::effective_config;
+use crate::server::http::{ApiResult, ClientError, client_error, json_error, json_object_body, json_response};
+use crate::server::provider_callbacks::run_callback;
 use crate::server::provider_config::{
     ConfigError, parse_provider_config, provider_config_is_complete, provider_fields_for_response,
     public_provider_config,
@@ -52,21 +50,24 @@ pub(crate) async fn stored_config(
         .await
 }
 
-/// Removes what the shop saved for the provider `name`: whether there was a
-/// configuration.
+/// Removes what the shop saved for the provider `name`, and the result of its
+/// last check: whether there was a configuration.
 pub(crate) async fn remove_provider_config(
     app: &OpenShop,
     owner: ProviderOwner<'_>,
     name: &str,
 ) -> anyhow::Result<bool> {
-    let removed =
-        sqlx::query("DELETE FROM provider_configs WHERE app_handle = $1 AND shop = $2 AND provider_name = $3")
-            .bind(owner.shopify_app)
-            .bind(owner.shop)
-            .bind(name)
-            .execute(app.db())
-            .await?;
-    Ok(removed.rows_affected() > 0)
+    // The row of a dynamic provider can hold its last check alone.
+    let removed: Option<(bool,)> = sqlx::query_as(
+        "DELETE FROM provider_configs WHERE app_handle = $1 AND shop = $2 AND provider_name = $3 \
+         RETURNING config IS NOT NULL",
+    )
+    .bind(owner.shopify_app)
+    .bind(owner.shop)
+    .bind(name)
+    .fetch_optional(app.db())
+    .await?;
+    Ok(removed.is_some_and(|(configured,)| configured))
 }
 
 /// A provider of the application and what the session's shop saved for it,
@@ -79,7 +80,8 @@ pub(crate) struct ProviderItem<'a> {
     pub(crate) fields: JsonMap,
     /// The values saved, passwords left out.
     pub(crate) config: JsonMap,
-    /// Every required field has a value saved.
+    /// Every required field has a value saved: so is a dynamic provider
+    /// without any.
     pub(crate) configured: bool,
     pub(crate) last_checked_at: Option<String>,
     pub(crate) last_check_ok: Option<bool>,
@@ -95,16 +97,25 @@ impl ProviderItem<'_> {
             .unwrap_or(false)
     }
 
+    /// Whether a loader gives the configuration of the provider.
+    pub(crate) fn is_dynamic(&self) -> bool {
+        self.provider.loader.is_some()
+    }
+
     /// What `GET /api/providers` answers for it.
     fn to_json(&self) -> Value {
-        json!({
+        let mut item = json!({
             "name": self.name,
             "fields": self.fields,
             "config": self.config,
             "configured": self.configured,
             "lastCheckedAt": self.last_checked_at,
             "lastCheckOk": self.last_check_ok,
-        })
+        });
+        if self.is_dynamic() {
+            item["dynamic"] = json!(true);
+        }
+        item
     }
 }
 
@@ -243,7 +254,7 @@ pub(crate) enum CheckOutcome {
     NotFound,
     /// The provider has no checker.
     NoChecker,
-    /// What the checker answered, stored for the saved configuration.
+    /// What the checker answered, stored for the configuration it checked.
     Answered(bool),
     /// The checker took longer than [`CHECK_TIMEOUT`]; the stored result is untouched.
     TimedOut,
@@ -267,9 +278,11 @@ impl CheckOutcome {
 }
 
 /// Runs the checker of the provider `name` with the configuration the shop
-/// of `owner` saved, for [`CHECK_TIMEOUT`] at most, and stores what it
-/// answered when a configuration is saved. A failure of the checker is
-/// logged under an id unless it was written for the client.
+/// of `owner` saved, or the one its loader gives, for [`CHECK_TIMEOUT`] at
+/// most, and stores what it answered when a configuration is saved or the
+/// provider has a loader, unless what is saved changed since the check read
+/// it. A failure of the checker or of the loader is logged under an id, by its
+/// category, unless it was written for the client.
 pub(crate) async fn check_provider_connection(
     app: &OpenShop,
     owner: ProviderOwner<'_>,
@@ -281,31 +294,57 @@ pub(crate) async fn check_provider_connection(
     let Some(checker) = &provider.checker else {
         return Ok(CheckOutcome::NoChecker);
     };
-    let stored = stored_config(app, owner, name).await?;
+    let what = format!("Check of provider \"{name}\" failed");
 
     let check = async {
+        let stored = stored_config(app, owner, name).await?;
         let config = app
             .crypto()
             .decrypt_config(stored.as_ref().and_then(|row| row.config.as_ref()))?;
-        let ok = AssertUnwindSafe(checker(config))
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| Err(public_error("checker panicked")))?;
+        let answer = match effective_config(app, owner, name, provider, config).await {
+            Ok(config) => run_callback("checker", owner, || checker(config)).await,
+            Err(failure) => Err(failure),
+        };
+        let ok = match answer {
+            Ok(ok) => ok,
+            Err(failure) => return Ok(CheckOutcome::Failed(failure.client_error(&what))),
+        };
 
+        // The answer is about the configuration that was read: not about one
+        // saved, or removed, meanwhile.
         if let Some(stored) = &stored {
-            sqlx::query("UPDATE provider_configs SET last_checked_at = now(), last_check_ok = $1 WHERE id = $2")
-                .bind(ok)
-                .bind(stored.id)
-                .execute(app.db())
-                .await?;
+            sqlx::query(
+                "UPDATE provider_configs SET last_checked_at = now(), last_check_ok = $1 \
+                 WHERE id = $2 AND updated_at = $3",
+            )
+            .bind(ok)
+            .bind(stored.id)
+            .bind(stored.updated_at)
+            .execute(app.db())
+            .await?;
+        } else if provider.loader.is_some() {
+            // Nothing is saved for the provider: a row without a configuration
+            // holds the check, never what the loader returned.
+            sqlx::query(
+                "INSERT INTO provider_configs \
+                 (app_handle, shop, provider_name, config, last_checked_at, last_check_ok) \
+                 VALUES ($1, $2, $3, NULL, now(), $4) \
+                 ON CONFLICT (app_handle, shop, provider_name) DO NOTHING",
+            )
+            .bind(owner.shopify_app)
+            .bind(owner.shop)
+            .bind(name)
+            .bind(ok)
+            .execute(app.db())
+            .await?;
         }
-        anyhow::Ok(ok)
+        anyhow::Ok(CheckOutcome::Answered(ok))
     };
 
     Ok(match tokio::time::timeout(CHECK_TIMEOUT, check).await {
-        Ok(Ok(ok)) => CheckOutcome::Answered(ok),
+        Ok(Ok(outcome)) => outcome,
         Err(_) => CheckOutcome::TimedOut,
-        Ok(Err(error)) => CheckOutcome::Failed(client_error(&format!("Check of provider \"{name}\" failed"), &error)),
+        Ok(Err(error)) => CheckOutcome::Failed(client_error(&what, &error)),
     })
 }
 

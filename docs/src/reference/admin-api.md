@@ -223,7 +223,7 @@ with `key and enabled are required`.
 
 | Method and path | Request | Response |
 | --- | --- | --- |
-| `GET /api/providers` | — | `[{ name, fields, config, configured, lastCheckedAt, lastCheckOk }]`: definitions, public config, and last health check. |
+| `GET /api/providers` | — | `[{ name, fields, config, configured, lastCheckedAt, lastCheckOk }]`: definitions, public config, and last health check. `dynamic: true` when the provider has a [loader](providers.md#loader). |
 | `PUT /api/providers/:name` | `{ "config": { ... } }` | Validates, keeps stored passwords left blank, encrypts, and stores config: `{ ok: true }`. |
 | `POST /api/providers/:name/check` | — | `{ ok }`; `{ ok: false, error }` with `500` when the checker fails; `{ ok: false, error }` with `504` when it takes longer than 10 seconds. |
 
