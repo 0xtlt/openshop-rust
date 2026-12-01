@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::app::OpenShop;
 use crate::db::schema::ProviderConfigRow;
 use crate::runtime::time::to_iso;
+use crate::server::connectors::effective_config;
 use crate::server::http::{
     ApiResult, ClientError, client_error, json_error, json_object_body, json_response, public_error,
 };
@@ -52,21 +53,24 @@ pub(crate) async fn stored_config(
         .await
 }
 
-/// Removes what the shop saved for the provider `name`: whether there was a
-/// configuration.
+/// Removes what the shop saved for the provider `name`, and the result of its
+/// last check: whether there was a configuration.
 pub(crate) async fn remove_provider_config(
     app: &OpenShop,
     owner: ProviderOwner<'_>,
     name: &str,
 ) -> anyhow::Result<bool> {
-    let removed =
-        sqlx::query("DELETE FROM provider_configs WHERE app_handle = $1 AND shop = $2 AND provider_name = $3")
-            .bind(owner.shopify_app)
-            .bind(owner.shop)
-            .bind(name)
-            .execute(app.db())
-            .await?;
-    Ok(removed.rows_affected() > 0)
+    // The row of a dynamic provider can hold its last check alone.
+    let removed: Option<(bool,)> = sqlx::query_as(
+        "DELETE FROM provider_configs WHERE app_handle = $1 AND shop = $2 AND provider_name = $3 \
+         RETURNING config IS NOT NULL",
+    )
+    .bind(owner.shopify_app)
+    .bind(owner.shop)
+    .bind(name)
+    .fetch_optional(app.db())
+    .await?;
+    Ok(removed.is_some_and(|(configured,)| configured))
 }
 
 /// A provider of the application and what the session's shop saved for it,
@@ -79,7 +83,8 @@ pub(crate) struct ProviderItem<'a> {
     pub(crate) fields: JsonMap,
     /// The values saved, passwords left out.
     pub(crate) config: JsonMap,
-    /// Every required field has a value saved.
+    /// Every required field has a value saved: so is a dynamic provider
+    /// without any.
     pub(crate) configured: bool,
     pub(crate) last_checked_at: Option<String>,
     pub(crate) last_check_ok: Option<bool>,
@@ -95,16 +100,25 @@ impl ProviderItem<'_> {
             .unwrap_or(false)
     }
 
+    /// Whether a loader gives the configuration of the provider.
+    pub(crate) fn is_dynamic(&self) -> bool {
+        self.provider.loader.is_some()
+    }
+
     /// What `GET /api/providers` answers for it.
     fn to_json(&self) -> Value {
-        json!({
+        let mut item = json!({
             "name": self.name,
             "fields": self.fields,
             "config": self.config,
             "configured": self.configured,
             "lastCheckedAt": self.last_checked_at,
             "lastCheckOk": self.last_check_ok,
-        })
+        });
+        if self.is_dynamic() {
+            item["dynamic"] = json!(true);
+        }
+        item
     }
 }
 
@@ -267,9 +281,9 @@ impl CheckOutcome {
 }
 
 /// Runs the checker of the provider `name` with the configuration the shop
-/// of `owner` saved, for [`CHECK_TIMEOUT`] at most, and stores what it
-/// answered when a configuration is saved. A failure of the checker is
-/// logged under an id unless it was written for the client.
+/// of `owner` saved, or the one its loader gives, for [`CHECK_TIMEOUT`] at
+/// most, and stores what it answered when a configuration is saved or the
+/// provider has a loader. A failure of the checker or of the loader is logged under an id unless it was written for the client.
 pub(crate) async fn check_provider_connection(
     app: &OpenShop,
     owner: ProviderOwner<'_>,
@@ -287,6 +301,10 @@ pub(crate) async fn check_provider_connection(
         let config = app
             .crypto()
             .decrypt_config(stored.as_ref().and_then(|row| row.config.as_ref()))?;
+        let config = AssertUnwindSafe(effective_config(app, owner, name, provider, config))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(public_error("loader panicked")))?;
         let ok = AssertUnwindSafe(checker(config))
             .catch_unwind()
             .await
@@ -298,6 +316,22 @@ pub(crate) async fn check_provider_connection(
                 .bind(stored.id)
                 .execute(app.db())
                 .await?;
+        } else if provider.loader.is_some() {
+            // Nothing is saved for the provider: a row without a configuration
+            // holds the check, never what the loader returned.
+            sqlx::query(
+                "INSERT INTO provider_configs \
+                 (app_handle, shop, provider_name, config, last_checked_at, last_check_ok) \
+                 VALUES ($1, $2, $3, NULL, now(), $4) \
+                 ON CONFLICT (app_handle, shop, provider_name) DO UPDATE \
+                 SET last_checked_at = EXCLUDED.last_checked_at, last_check_ok = EXCLUDED.last_check_ok",
+            )
+            .bind(owner.shopify_app)
+            .bind(owner.shop)
+            .bind(name)
+            .bind(ok)
+            .execute(app.db())
+            .await?;
         }
         anyhow::Ok(ok)
     };

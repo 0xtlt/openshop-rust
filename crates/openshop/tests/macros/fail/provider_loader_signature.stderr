@@ -1,0 +1,5 @@
+error: the loader is `async fn(ctx: ProviderLoaderContext) -> Result<Self>`
+  --> tests/macros/fail/provider_loader_signature.rs:12:14
+   |
+12 |     async fn load(&self) -> Result<Self> {
+   |              ^^^^

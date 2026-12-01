@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: a `#[field(dynamic)]` gets its value from the `#[loader]` of the provider, and this `#[provider]` has none
+  --> tests/macros/fail/provider_dynamic_without_loader.rs:10:6
+   |
+10 | impl Warehouse {
+   |      ^^^^^^^^^ evaluation of `_` failed here

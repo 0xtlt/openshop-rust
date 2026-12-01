@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Dynamic provider credentials: a `#[loader]` in a `#[provider]` block, or
+  `Provider::loader(…)`, gives the configuration of a provider from a vault or
+  an API when it is used. It receives a `ProviderLoaderContext` (the shop, the
+  database, what the shop saved) and its result is never saved nor shown.
+  `#[field(dynamic)]` keeps a field the loader fills out of the form.
+  `ProviderStatus::dynamic` and `dynamic` in `GET /api/providers` say that a
+  provider has a loader.
+
+### Changed
+
+- The connectors of a context load the configuration of a provider at the
+  first call of that provider, instead of those of every provider at the first
+  call of any.
+- `Invalid configuration for provider …` no longer quotes the value that does
+  not fit the type of the configuration: it shows `[redacted]`.
+
 ## 0.1.0-rc.11
 
 ### Added
