@@ -880,6 +880,7 @@ fn what_a_url_carries_of_secrets_is_not_sent_in_a_trace_context() {
 fn what_a_loader_or_a_checker_fails_with_is_reported_without_its_secrets() {
     use openshop::builder::Provider;
     const SECRET: &str = "vault-secret-4242";
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
 
     fn fail(panics: bool) -> openshop::Result<()> {
         if panics {
@@ -906,6 +907,23 @@ fn what_a_loader_or_a_checker_fails_with_is_reported_without_its_secrets() {
             });
             config = config.provider(loading).provider(checking);
         }
+        // Given up, and panics while it is dropped.
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+                panic!("token={SECRET}");
+            }
+        }
+        config = config.provider(
+            Provider::new("bomb")
+                .loader(|_| async {
+                    let _bomb = Bomb;
+                    std::future::pending().await
+                })
+                .checker(|_| async { Ok(true) })
+                .method("ping", |_, _| async { Ok(json!(null)) }),
+        );
         let flow = Flow::new(FLOW, |ctx: FlowContext| async move {
             let provider = ctx.input["provider"].as_str().unwrap().to_string();
             ctx.connectors.call(&provider, "ping", ()).await.map(|_| ())
@@ -931,6 +949,10 @@ fn what_a_loader_or_a_checker_fails_with_is_reported_without_its_secrets() {
             let body = ctx.post(&path).send().await.unwrap().text().await.unwrap();
             assert!(body.contains("\"ok\":false") && !body.contains(SECRET), "{body}");
         }
+        let connectors = openshop::Connectors::for_shop(&ctx.app, &ctx.shop, "default");
+        let call = connectors.call("bomb", "ping", ());
+        assert!(tokio::time::timeout(Duration::from_millis(500), call).await.is_err());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
         ctx.shutdown().await.unwrap();
     });
 

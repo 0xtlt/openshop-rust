@@ -256,7 +256,8 @@ error of a run is saved and shown in the admin. The same rule applies to the
 [check](#checker). The logs and Sentry get that id and the category of the
 error (`http`, `database`, `shopify`, `timeout`, `json`, `io`,
 `configuration` or `error`), never its text, which can hold a credential. A panic
-is told by the place it happened at, without its message, unless it is in a task the loader spawned. Log in the
+is logged by the place it happened at, without its message, unless it is in a task the loader spawned, and the
+caller reads `loader panicked` and the id. Log in the
 loader what helps to diagnose it, or return a `PublicError`. A value of the
 struct that cannot be serialized fails the load, with the name of its field.
 

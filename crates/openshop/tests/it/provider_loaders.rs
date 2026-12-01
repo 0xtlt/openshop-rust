@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use crate::common::{LogCapture, check_provider, save_provider_config, shop_connectors as connectors};
+use futures::FutureExt;
 use openshop::builder::{Field, Flow, Provider, ProviderCall};
 use openshop::prelude::*;
 use openshop::providers::{Check, ProviderStatus, Saved};
@@ -483,11 +484,14 @@ async fn an_error_of_a_loader_reaches_the_caller_without_its_secrets(ctx: &TestC
     save_provider_config(ctx, "broken", json!({ "mode": "panic" })).await;
     let error = shown(ping().await.unwrap_err());
     assert!(
-        error.contains("Loading the configuration of provider \"broken\" failed: loader panicked"),
+        error.contains("Loading the configuration of provider \"broken\" failed: loader panicked (error id "),
         "{error}"
     );
     assert!(!error.contains(SECRET), "{error}");
-    assert!(logs.text().contains("provider_loaders.rs"), "{}", logs.text());
+    let id = error.split("error id ").nth(1).unwrap().split(')').next().unwrap();
+    let logged = logs.text();
+    let line = logged.lines().find(|line| line.contains(id)).expect("logged");
+    assert!(line.contains("provider_loaders.rs"), "{line}");
 
     // A failure is not kept: the next call of the same context loads again.
     let connectors = connectors(ctx).await;
@@ -523,11 +527,21 @@ async fn a_check_whose_loader_fails_answers_without_its_secrets(ctx: &TestContex
     assert!(saved_rows(ctx).await.is_empty());
     assert_eq!(store.status().await.unwrap().last_check_ok, None);
 
-    for (mode, message) in [("public", "The vault is sealed"), ("panic", "loader panicked")] {
-        save_provider_config(ctx, "broken", json!({ "mode": mode })).await;
-        assert_eq!(store.check().await.unwrap(), Check::Failed(message.to_string()));
-    }
+    save_provider_config(ctx, "broken", json!({ "mode": "public" })).await;
+    assert_eq!(
+        store.check().await.unwrap(),
+        Check::Failed("The vault is sealed".to_string())
+    );
+    save_provider_config(ctx, "broken", json!({ "mode": "panic" })).await;
+    let Check::Failed(message) = store.check().await.unwrap() else {
+        panic!("answered");
+    };
+    assert!(message.starts_with("loader panicked (error id "), "{message}");
+    let failed = check_provider(ctx, "broken").await;
+    let id = failed["errorId"].as_str().expect("an error id");
+    assert_eq!(failed["error"], format!("Error: loader panicked (error id {id})"));
     let logged = logs.text();
+    assert!(logged.contains(id), "{logged}");
     assert!(logged.contains("Check of provider \"broken\" failed"), "{logged}");
     assert!(!logged.contains(SECRET), "{logged}");
 }
@@ -653,16 +667,25 @@ async fn a_load_given_up_is_taken_over_by_a_call_that_waits_for_it() {
     let gate = Arc::new(Gate::default());
     let ctx = gated_context(&gate).await;
     let connectors = connectors(&ctx).await;
-    let given_up = async {
-        tokio::select! {
-            biased;
-            _ = connectors.call("gated", "account", ()) => unreachable!("the gate is closed"),
-            () = gate.entered.notified() => {}
-        }
+    let mut given_up = Box::pin(connectors.call("gated", "account", ()));
+    tokio::select! {
+        biased;
+        _ = &mut given_up => unreachable!("the gate is closed"),
+        () = gate.entered.notified() => {}
+    }
+    // The first call is the one that loads, the second one waits for it.
+    let mut waiting = Box::pin(connectors.call("gated", "account", ()));
+    assert!((&mut waiting).now_or_never().is_none());
+    assert_eq!(gate.loads(), 1);
+
+    drop(given_up);
+    let (waited, ()) = tokio::join!(waiting, async {
+        gate.entered.notified().await;
+        assert_eq!(gate.loads(), 2);
         gate.release.notify_one();
-    };
-    let (waited, ()) = tokio::join!(connectors.call("gated", "account", ()), given_up);
+    });
     assert_eq!(waited.unwrap(), Value::Null);
+    assert_eq!(gate.loads(), 2);
     ctx.shutdown().await.unwrap();
 }
 
@@ -706,6 +729,82 @@ async fn a_check_does_not_mark_a_configuration_saved_meanwhile() {
     gate.release.notify_one();
     assert_eq!(store.check().await.unwrap(), Check::Ok);
     assert_eq!(store.status().await.unwrap().last_check_ok, Some(true));
+    ctx.shutdown().await.unwrap();
+}
+
+/// Fails as if Shopify no longer served a shop, as `stored` says.
+fn refused() -> Provider {
+    let text = |stored: &JsonMap, key: &str| stored[key].as_str().unwrap().to_string();
+    Provider::new("refused")
+        .field("shop", Field::text("Shop"))
+        .field("shopifyApp", Field::text("App"))
+        .loader(move |ctx| async move {
+            Err(anyhow::Error::from(openshop::ShopUnavailable {
+                shop: text(&ctx.stored, "shop"),
+                shopify_app: text(&ctx.stored, "shopifyApp"),
+                status: 402,
+            })
+            .context(format!("token={SECRET}")))
+        })
+        .method("ping", |_, _| async { Ok(Value::Null) })
+}
+
+#[tokio::test]
+async fn only_the_shop_of_the_provider_is_told_unavailable() {
+    let config = OpenShopConfig::builder()
+        .provider(refused())
+        .flow(
+            Flow::new("ping", |ctx| async move {
+                ctx.connectors.call("refused", "ping", ()).await.map(|_| ())
+            })
+            .concurrency(openshop::Concurrency::Allow),
+        )
+        .build()
+        .unwrap();
+    let ctx = TestContext::with_options(config, TestOptions::installed())
+        .await
+        .unwrap();
+    let logs = LogCapture::start().await;
+    let save = async |shop: &str, app: &str| {
+        save_provider_config(&ctx, "refused", json!({ "shop": shop, "shopifyApp": app })).await;
+    };
+
+    save(&ctx.shop, "default").await;
+    let error = connectors(&ctx).await.call("refused", "ping", ()).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<openshop::ShopUnavailable>(),
+        Some(&openshop::ShopUnavailable {
+            shop: ctx.shop.clone(),
+            shopify_app: "default".to_string(),
+            status: 402,
+        })
+    );
+    assert!(!format!("{error:?}").contains(SECRET), "{error:?}");
+    assert_eq!(
+        run_flow(&ctx, "ping").await,
+        openshop::RunOutcome::ShopUnavailable { status: 402 }
+    );
+
+    // Of another shop or app, whose names are the application's: a failure
+    // like any other.
+    let other_shop = format!("{SECRET}.myshopify.com");
+    for (shop, app) in [(other_shop.as_str(), "default"), (ctx.shop.as_str(), SECRET)] {
+        save(shop, app).await;
+        let error = connectors(&ctx).await.call("refused", "ping", ()).await.unwrap_err();
+        assert_eq!(openshop::shop_unavailable(&error), None, "{error:?}");
+        let error = format!("{error:?}");
+        assert!(error.contains("Internal error (error id "), "{error}");
+        assert!(!error.contains(SECRET), "{error}");
+        let id = error.split("error id ").nth(1).unwrap().split(')').next().unwrap();
+        let logged = logs.text();
+        let line = logged.lines().find(|line| line.contains(id)).expect("logged");
+        assert!(line.contains(r#""category":"shopify""#), "{line}");
+        let openshop::RunOutcome::Failed { error, .. } = run_flow(&ctx, "ping").await else {
+            panic!("the flow failed");
+        };
+        assert!(!error.contains(SECRET), "{error}");
+    }
+    assert!(!logs.text().contains(SECRET), "{}", logs.text());
     ctx.shutdown().await.unwrap();
 }
 

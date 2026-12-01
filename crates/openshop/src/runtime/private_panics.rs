@@ -6,10 +6,13 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::panic::{self, AssertUnwindSafe};
-use std::pin::pin;
+use std::pin::Pin;
 use std::sync::Once;
 
 use futures::FutureExt;
+use serde_json::json;
+
+use crate::runtime::logger;
 
 thread_local! {
     /// Whether what this thread is running keeps its panics private.
@@ -78,19 +81,53 @@ pub(crate) struct PrivatePanic {
 }
 
 impl PrivatePanic {
-    fn caught(_payload: Box<dyn Any + Send>) -> Self {
-        Self { place: PLACE.take() }
+    /// Called while the panics of the thread are private: the payload is a
+    /// value of the application, whose destructor can panic too.
+    fn caught(payload: Box<dyn Any + Send>) -> Self {
+        let place = PLACE.try_with(RefCell::take).ok().flatten();
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            // No end to it otherwise: a payload that panics with another one.
+            Box::leak(payload);
+            let _ = PLACE.try_with(RefCell::take);
+        }
+        Self { place }
     }
 }
 
-/// Runs `work`, the call that makes the future included.
+/// A future whose destructors are run as its polls are, when it is given up
+/// before its end too.
+struct Guarded<F> {
+    future: Option<Pin<Box<F>>>,
+}
+
+impl<F> Drop for Guarded<F> {
+    fn drop(&mut self) {
+        let future = self.future.take();
+        let Err(panic) = run_sync(|| drop(future)) else {
+            return;
+        };
+        // Nobody waits for the future anymore: a line of log is all there is.
+        if !std::thread::panicking() {
+            let mut details = json!({ "category": "panic" });
+            if let Some(place) = panic.place {
+                details["at"] = json!(place);
+            }
+            logger::error_with("[openshop] A provider panicked while it was given up", details);
+        }
+    }
+}
+
+/// Runs `work`, the call that makes the future and the drop of it included.
 pub(crate) async fn run<F: Future>(work: impl FnOnce() -> F) -> Result<F::Output, PrivatePanic> {
     install_hook();
-    let mut work = pin!(AssertUnwindSafe(async { work().await }).catch_unwind());
+    let mut work = Guarded {
+        future: Some(Box::pin(AssertUnwindSafe(async { work().await }).catch_unwind())),
+    };
     poll_fn(|context| {
         // The future can move to another thread between two polls.
         let _private = Private::enter();
-        work.as_mut().poll(context).map_err(PrivatePanic::caught)
+        let future = work.future.as_mut().expect("taken by its drop alone");
+        future.as_mut().poll(context).map_err(PrivatePanic::caught)
     })
     .await
 }
@@ -104,6 +141,9 @@ pub(crate) fn run_sync<T>(work: impl FnOnce() -> T) -> Result<T, PrivatePanic> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     use super::*;
 
     #[tokio::test]
@@ -123,5 +163,57 @@ mod tests {
         assert!(run_sync(|| -> () { panic!("token=secret") }).is_err());
         assert!(!is_private());
         assert_eq!(run(|| async { is_private() }).await, Ok(true));
+    }
+
+    /// Panics with a secret when it is dropped, and says whether that was private.
+    struct Bomb(Arc<Mutex<Vec<bool>>>);
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push(is_private());
+            panic!("token=secret");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_panic_of_a_drop_is_private_when_the_future_is_given_up() {
+        let drops = Arc::default();
+        let work = async |drops: &Arc<Mutex<Vec<bool>>>| {
+            let _bomb = Bomb(drops.clone());
+            std::future::pending::<()>().await;
+        };
+
+        // Canceled.
+        let mut canceled = Box::pin(run(|| work(&drops)));
+        assert!((&mut canceled).now_or_never().is_none());
+        drop(canceled);
+        assert_eq!(*drops.lock().unwrap(), [true]);
+
+        // Out of time.
+        let timed_out = tokio::time::timeout(Duration::from_millis(1), run(|| work(&drops)));
+        assert!(timed_out.await.is_err());
+        assert_eq!(*drops.lock().unwrap(), [true, true]);
+
+        // While the thread unwinds already.
+        let mut unwound = Box::pin(run(|| work(&drops)));
+        assert!((&mut unwound).now_or_never().is_none());
+        let caught = run_sync(|| {
+            let _unwound = unwound;
+            panic!("another one")
+        });
+        assert!(caught.is_err());
+        assert_eq!(*drops.lock().unwrap(), [true, true, true]);
+        assert!(!is_private());
+    }
+
+    #[tokio::test]
+    async fn the_payload_of_a_private_panic_is_dropped_privately() {
+        let drops = Arc::default();
+        let bomb = Bomb(Arc::clone(&drops));
+        let caught = run(|| async { panic::panic_any(bomb) }).await;
+        let caught = caught.map(|(): ()| ()).unwrap_err();
+        assert!(caught.place.is_some());
+        assert_eq!(*drops.lock().unwrap(), [true]);
+        assert!(!is_private());
     }
 }

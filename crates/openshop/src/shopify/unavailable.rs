@@ -109,17 +109,15 @@ pub(crate) fn run_shop_unavailable(error: &anyhow::Error, shop: &str, shopify_ap
     host.eq_ignore_ascii_case(&shop).then_some(status)
 }
 
-/// The [`ShopUnavailable`] `error` is, for an app named `shopify_app` when it
-/// is a bare refusal of the Admin API, without the rest of its chain. `None`
-/// for any other error.
-pub(crate) fn safe_shop_unavailable(error: &anyhow::Error, shopify_app: &str) -> Option<ShopUnavailable> {
-    let (shop, shopify_app, status) = match error.downcast_ref::<ShopUnavailable>() {
-        Some(known) => (known.shop.as_str(), known.shopify_app.as_str(), known.status),
-        None => {
-            let (status, host) = admin_api_refusal(error)?;
-            (host, shopify_app, status)
-        }
-    };
+/// The [`ShopUnavailable`] of `shop` and `shopify_app` when `error` says that
+/// Shopify no longer serves them. The error itself is the application's, and
+/// only its status is kept, one of [`UNAVAILABLE_STATUSES`]. `None` for any
+/// other error, the [`ShopUnavailable`] of another shop or app included.
+pub(crate) fn safe_shop_unavailable(error: &anyhow::Error, shop: &str, shopify_app: &str) -> Option<ShopUnavailable> {
+    let status = run_shop_unavailable(error, shop, shopify_app)?;
+    if !UNAVAILABLE_STATUSES.contains(&status) {
+        return None;
+    }
     Some(ShopUnavailable {
         shop: strict_shop_domain(shop)?,
         shopify_app: shopify_app.to_string(),
@@ -182,6 +180,24 @@ mod tests {
         assert_eq!(run_shop_unavailable(&error, "a", "default"), Some(404));
         assert_eq!(run_shop_unavailable(&error, "b.myshopify.com", "default"), None);
         assert_eq!(run_shop_unavailable(&error, "a.myshopify.com", "other"), None);
+    }
+
+    #[test]
+    fn it_is_rebuilt_for_its_own_shop_and_app_alone() {
+        use anyhow::Context;
+        let of = |shop: &str, shopify_app: &str, status| {
+            let forged = ShopUnavailable {
+                shop: shop.into(),
+                shopify_app: shopify_app.into(),
+                status,
+            };
+            let error = Err::<(), _>(forged).context("token=secret").unwrap_err();
+            safe_shop_unavailable(&error, "a.myshopify.com", "default")
+        };
+        assert_eq!(of("a.myshopify.com", "default", 404), Some(unavailable(404)));
+        assert_eq!(of("secret.myshopify.com", "default", 404), None);
+        assert_eq!(of("a.myshopify.com", "secret", 404), None);
+        assert_eq!(of("a.myshopify.com", "default", 4242), None);
     }
 
     #[test]

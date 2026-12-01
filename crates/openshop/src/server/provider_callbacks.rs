@@ -18,7 +18,7 @@ use crate::types::InvalidProviderConfig;
 /// was written for a client.
 #[derive(Debug, Clone)]
 pub(crate) enum CallbackFailure {
-    /// Shopify no longer serves the shop.
+    /// Shopify no longer serves the shop of the provider.
     Unavailable(ShopUnavailable),
     /// The text of a [`PublicError`].
     Public(String),
@@ -33,7 +33,7 @@ pub(crate) enum CallbackFailure {
 
 impl CallbackFailure {
     fn of(error: &anyhow::Error, owner: ProviderOwner<'_>) -> Self {
-        if let Some(unavailable) = safe_shop_unavailable(error, owner.shopify_app) {
+        if let Some(unavailable) = safe_shop_unavailable(error, owner.shop, owner.shopify_app) {
             return Self::Unavailable(unavailable);
         }
         let public = error.chain().find_map(|cause| {
@@ -74,22 +74,21 @@ impl CallbackFailure {
         logger::error_with(format!("[openshop] {what}"), details);
         let place = place.map(|place| format!(" at {place}")).unwrap_or_default();
         report::error(&anyhow!("{what}: {category}{place} (error id {id})"));
-        match message {
-            // Says nothing the panic did.
-            Some(message) => ClientError {
-                message,
-                error_id: None,
-            },
-            None => ClientError {
-                message: format!("Internal error (error id {id})"),
-                error_id: Some(id),
-            },
+        // Says nothing the panic did.
+        let message = message.unwrap_or_else(|| "Internal error".to_string());
+        ClientError {
+            message: format!("{message} (error id {id})"),
+            error_id: Some(id),
         }
     }
 }
 
 /// What kind of failure an error is, from its type alone.
 fn category(error: &anyhow::Error) -> &'static str {
+    // Of another shop or app than those of the provider.
+    if error.is::<ShopUnavailable>() {
+        return "shopify";
+    }
     error
         .chain()
         .find_map(|cause| {
@@ -120,8 +119,10 @@ pub(crate) async fn run_callback<T, F: Future<Output = Result<T>>>(
     owner: ProviderOwner<'_>,
     work: impl FnOnce() -> F,
 ) -> Result<T, CallbackFailure> {
+    // Its error is the application's too, until it is dropped.
+    let work = || async move { work().await.map_err(|error| CallbackFailure::of(&error, owner)) };
     match private_panics::run(work).await {
-        Ok(result) => result.map_err(|error| CallbackFailure::of(&error, owner)),
+        Ok(result) => result,
         Err(panic) => Err(CallbackFailure::Panicked { callback, panic }),
     }
 }
@@ -145,9 +146,11 @@ impl LoadFailure {
         let what = format!("Loading the configuration of provider \"{name}\" failed");
         let client = failure.client_error(&what);
         let message = format!("{what}: {}", client.message);
-        match client.error_id {
-            None => Self::Public(message),
-            Some(_) => Self::Internal(message),
+        match failure {
+            // Nothing in it is the application's, or was not written for the
+            // client: another id would replace the one it has.
+            CallbackFailure::Public(_) | CallbackFailure::Panicked { .. } => Self::Public(message),
+            CallbackFailure::Unavailable(_) | CallbackFailure::Failed(_) => Self::Internal(message),
         }
     }
 

@@ -23,10 +23,13 @@
 - What the checker of a provider fails with, when it is not a `PublicError`,
   is logged and reported by its category (`http`, `database`, `panic`…) and an
   id, without its text. The message of a panic in a checker or a loader is
-  neither printed nor reported.
-- A connection check no longer stores its answer when the configuration was
-  saved or removed while it ran, and reading the configuration counts in its
-  10 seconds.
+  neither printed nor reported, that of a panic while a canceled one is dropped
+  included; the caller reads `checker panicked` or `loader panicked` with the id.
+- A connection check no longer stores its answer in a row that was saved or
+  removed while it ran. A check of a provider with a loader that started
+  without a row creates one for its answer, but never overwrites a row saved
+  meanwhile (`ON CONFLICT DO NOTHING`). Reading the configuration counts in
+  its 10 seconds.
 - Saving or removing the configuration of a provider with `config_of` makes
   the connectors of the context forget that provider alone.
 

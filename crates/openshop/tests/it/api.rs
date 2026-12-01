@@ -2627,6 +2627,8 @@ async fn post_providers_check_reports_checker_failures() {
     let (status, body) = send(ctx.post("/api/providers/flaky/check")).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body["ok"], false);
+    let id = body["errorId"].as_str().expect("an error id");
+    assert_eq!(body["error"], format!("Error: checker panicked (error id {id})"));
 
     // The server keeps serving after a panicking checker.
     let (status, _) = send(ctx.get("/api/providers")).await;
