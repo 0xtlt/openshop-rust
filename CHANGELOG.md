@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.0-rc.13
+
+### Fixed
+
+- Shopify session token exchange (`RequestedToken::ExpiringOffline`) and OAuth
+  callbacks (`exchange_code_expiring`) now request expiring offline access
+  tokens, as Shopify requires for new apps since December 1, 2026 (#113, fixes
+  #112).
+- Installations now store nullable `access_token_expires_at`, `refresh_token`
+  and `refresh_token_expires_at` fields. The refresh token is encrypted at rest.
+  `Auth::expiring_token` renews access tokens automatically, and PostgreSQL
+  serializes refresh token rotation.
+- The first Admin API call for an installation with a legacy non-expiring token
+  triggers Shopify's Option 2 migration. Timeouts and ambiguous responses
+  preserve the 7-day recovery window. Revoked or invalid tokens recover through
+  session token exchange.
+
 ## 0.1.0-rc.12
 
 ### Added
