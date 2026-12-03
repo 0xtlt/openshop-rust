@@ -168,8 +168,8 @@ async fn shopify_answers_each_operation_by_its_name() {
     );
     assert!(ctx.shopify.unanswered().is_empty());
     ctx.shopify.assert_answered();
-    // The transport recorded them too, as before.
-    assert_eq!(ctx.transport.requests().len(), 2);
+    // The transport recorded both Admin API calls as well.
+    assert_eq!(crate::common::graphql_requests(&ctx).len(), 2);
     ctx.shutdown().await.unwrap();
 }
 

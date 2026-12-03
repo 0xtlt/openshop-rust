@@ -190,7 +190,13 @@ async fn a_refused_offline_token_marks_the_installation_uninstalled(ctx: &TestCo
         Ok(match request.body["grant_type"].as_str() {
             Some("urn:ietf:params:oauth:grant-type:token-exchange") => MockTransport::json(
                 200,
-                json!({ "access_token": "reinstalled-token", "scope": "read_products" }),
+                json!({
+                    "access_token": "reinstalled-token",
+                    "refresh_token": "fixture-refresh-token",
+                    "expires_in": 3600,
+                    "refresh_token_expires_in": 7_776_000,
+                    "scope": "read_products",
+                }),
             ),
             _ => MockTransport::json(400, json!({ "error": "shop_not_permitted" })),
         })

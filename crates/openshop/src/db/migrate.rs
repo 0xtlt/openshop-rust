@@ -76,6 +76,11 @@ pub const FRAMEWORK_MIGRATIONS: &[FrameworkMigration] = &[
         name: "openshop_run_parent_index",
         sql: include_str!("../../migrations/0008_openshop_run_parent_index.sql"),
     },
+    FrameworkMigration {
+        id: "0009_openshop_installation_token_expiry",
+        name: "openshop_installation_token_expiry",
+        sql: include_str!("../../migrations/0009_openshop_installation_token_expiry.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

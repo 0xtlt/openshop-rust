@@ -2254,6 +2254,9 @@ async fn openshop_admin_graphql_gets_the_token_of_the_client_credentials_shop_an
     let issued = issued_tokens.clone();
     ctx.transport.respond_with(move |request| {
         if request.url == format!("https://{SHOP_B}/admin/oauth/access_token") {
+            if request.body["grant_type"] != "client_credentials" {
+                return Ok(MockTransport::json(400, json!({ "error": "invalid_subject_token" })));
+            }
             let number = issued.fetch_add(1, Ordering::SeqCst) + 1;
             return Ok(MockTransport::json(
                 200,

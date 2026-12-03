@@ -6,8 +6,8 @@ use axum::http::header::AUTHORIZATION;
 use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::json;
-use shopify_api::TokenData;
 use shopify_api::oauth::{RequestedToken, SessionToken};
+use sqlx::{Postgres, Transaction};
 
 use super::http::{header, json_error};
 use super::jwt::{is_staff_subject, read_jwt_audience};
@@ -17,6 +17,7 @@ use crate::app::OpenShop;
 use crate::runtime::{logger, report};
 use crate::shopify::client::ShopifyClient;
 use crate::shopify::client_credentials::Grant;
+use crate::shopify::offline::{self, Stored};
 use crate::shopify::token_exchange::TIMEOUT;
 
 /// The authenticated shop of an Admin API request.
@@ -124,27 +125,28 @@ pub(crate) async fn ensure_installation(
     shop: &str,
     session: &SessionToken,
 ) -> anyhow::Result<()> {
-    let existing = stored_token(app, shopify_app, shop).await?;
-    if let Some(stored) = existing.as_ref().filter(|token| !token.is_empty()) {
-        let expiring = app
-            .crypto()
-            .decrypt_string(Some(stored))
-            .ok()
-            .flatten()
-            .is_some_and(|token| {
-                let credentials = app.client_credentials();
-                credentials.expiring(&shopify_app.handle, shop, &token)
-                    || credentials.exchange_due(&shopify_app.handle, shop, &token)
-            });
-        if !expiring {
+    if shopify_app.api_key.is_empty() || shopify_app.api_secret.trim().is_empty() {
+        return Ok(());
+    }
+    let existing = offline::stored(app, &shopify_app.handle, shop).await?;
+    if let Some(token) = existing
+        .as_ref()
+        .filter(|row| !row.uninstalled)
+        .and_then(|row| row.token.as_ref())
+    {
+        let credentials = app.client_credentials();
+        let exchange = if token.refresh_token.is_some() {
+            !token.can_refresh()
+        } else {
+            token.expires_within(std::time::Duration::from_secs(5 * 60))
+                || credentials.exchange_due(&shopify_app.handle, shop, &token.access_token)
+        };
+        if !exchange {
             return Ok(());
         }
     }
-    if shopify_app.api_key.is_empty() || shopify_app.api_secret.is_empty() {
-        return Ok(());
-    }
 
-    match exchange_once(app, shopify_app, shop, session, &existing).await {
+    match exchange_once(app, shopify_app, shop, session, existing.as_ref()).await {
         Ok(Exchange::Done) => return Ok(()),
         // Shopify does not answer: the grant would wait for it as well.
         Ok(Exchange::TimedOut) => return Ok(()),
@@ -165,47 +167,6 @@ pub(crate) async fn ensure_installation(
     Ok(())
 }
 
-/// Stores the offline access token Shopify gave a shop, and drops the token
-/// of the client credentials grant held for it. An installation by OAuth
-/// (`reinstall`) starts again: its nonce is spent and `installed_at` is now.
-pub(crate) async fn store_access_token(
-    app: &OpenShop,
-    shopify_app: &str,
-    shop: &str,
-    token: &TokenData,
-    reinstall: bool,
-) -> anyhow::Result<()> {
-    let restart = if reinstall {
-        ", nonce = NULL, installed_at = now()"
-    } else {
-        ""
-    };
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO installations (app_handle, shop, access_token, scopes) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (app_handle, shop) DO UPDATE SET \
-           access_token = EXCLUDED.access_token, scopes = EXCLUDED.scopes, uninstalled_at = NULL{restart}"
-    )))
-    .bind(shopify_app)
-    .bind(shop)
-    .bind(app.crypto().encrypt_string(&token.access_token)?)
-    .bind(token.scope.as_deref())
-    .execute(app.db())
-    .await?;
-    app.client_credentials().forget(shopify_app, shop);
-    Ok(())
-}
-
-/// The access token of the row as it is stored, if the row has one.
-async fn stored_token(app: &OpenShop, shopify_app: &ResolvedShopifyApp, shop: &str) -> anyhow::Result<Option<String>> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT access_token FROM installations WHERE app_handle = $1 AND shop = $2 LIMIT 1")
-            .bind(&shopify_app.handle)
-            .bind(shop)
-            .fetch_optional(app.db())
-            .await?;
-    Ok(row.and_then(|(token,)| token))
-}
-
 /// How the exchange of a request ended.
 enum Exchange {
     /// Shopify gave a token that is stored, or another request stored one
@@ -224,7 +185,7 @@ async fn exchange_once(
     shopify_app: &ResolvedShopifyApp,
     shop: &str,
     session: &SessionToken,
-    seen: &Option<String>,
+    seen: Option<&Stored>,
 ) -> anyhow::Result<Exchange> {
     let exchanges = &app.client_credentials().exchanges;
     if exchanges.held_back(&shopify_app.handle, shop) {
@@ -235,17 +196,60 @@ async fn exchange_once(
     if exchanges.held_back(&shopify_app.handle, shop) {
         return Ok(Exchange::Failed);
     }
-    if stored_token(app, shopify_app, shop).await? != *seen {
+    let mut tx = offline::installation_turn(app.db(), &shopify_app.handle, shop).await?;
+    let current = offline::load(&mut *tx, app.crypto(), &shopify_app.handle, shop).await?;
+    if current.as_ref() != seen {
         return Ok(Exchange::Done);
     }
+    app.crypto().can_encrypt()?;
+    // Shopify can retire the previous pair as soon as the exchange succeeds.
+    let outcome = tokio::spawn(exchange_and_store(
+        app.clone(),
+        shopify_app.clone(),
+        shop.to_string(),
+        session.clone(),
+        tx,
+    ))
+    .await??;
+    if !matches!(outcome, Exchange::Done) {
+        exchanges.hold_back(&shopify_app.handle, shop);
+    }
+    Ok(outcome)
+}
 
-    let exchanged = tokio::time::timeout(TIMEOUT, exchange_token(app, shopify_app, shop, session)).await;
-    let outcome = match exchanged {
-        Ok(Ok(true)) => return Ok(Exchange::Done),
-        Ok(Ok(false)) => Exchange::Failed,
+async fn exchange_and_store(
+    app: OpenShop,
+    shopify_app: ResolvedShopifyApp,
+    shop: String,
+    session: SessionToken,
+    mut tx: Transaction<'static, Postgres>,
+) -> anyhow::Result<Exchange> {
+    let exchanged = tokio::time::timeout(
+        TIMEOUT,
+        shopify_app
+            .oauth
+            .exchange_session_token(&session, RequestedToken::ExpiringOffline),
+    )
+    .await;
+    match exchanged {
+        Ok(Ok(token)) => {
+            match offline::install(&mut tx, app.crypto(), &shopify_app.handle, &shop, &token, false).await {
+                Ok(()) => {
+                    tx.commit().await?;
+                    app.client_credentials().forget(&shopify_app.handle, &shop);
+                    logger::info(format!("[openshop] Token exchange successful for {shop}"));
+                    Ok(Exchange::Done)
+                }
+                Err(error) => {
+                    logger::warn(format!("{error:#}"));
+                    Ok(Exchange::Failed)
+                }
+            }
+        }
+        Ok(Err(shopify_api::Error::Auth { .. })) => Ok(Exchange::Failed),
         Ok(Err(error)) => {
             logger::warn(format!("{error:#}"));
-            Exchange::Failed
+            Ok(Exchange::Failed)
         }
         Err(_) => {
             logger::warn(format!(
@@ -253,32 +257,7 @@ async fn exchange_once(
                 shopify_app.handle,
                 TIMEOUT.as_secs()
             ));
-            Exchange::TimedOut
+            Ok(Exchange::TimedOut)
         }
-    };
-    exchanges.hold_back(&shopify_app.handle, shop);
-    Ok(outcome)
-}
-
-/// Exchanges the session token for an offline access token and stores it:
-/// whether Shopify gave one.
-async fn exchange_token(
-    app: &OpenShop,
-    shopify_app: &ResolvedShopifyApp,
-    shop: &str,
-    session: &SessionToken,
-) -> anyhow::Result<bool> {
-    let token = match shopify_app
-        .oauth
-        .exchange_session_token(session, RequestedToken::Offline)
-        .await
-    {
-        Ok(token) => token,
-        Err(shopify_api::Error::Auth { .. }) => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    store_access_token(app, &shopify_app.handle, shop, &token, false).await?;
-
-    logger::info(format!("[openshop] Token exchange successful for {shop}"));
-    Ok(true)
+    }
 }
