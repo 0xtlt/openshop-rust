@@ -231,7 +231,7 @@ async fn launch(ctx: &TestContext, extra: &[(&str, &str)]) -> Response {
 async fn a_page_that_needs_a_plan_answers_402_with_the_pricing_page() {
     let cwd = project(Some("my-app"));
     let transport = MockTransport::new();
-    transport.respond_json(subscriptions(&[("Basic", "ACTIVE"), ("Pro", "CANCELLED")]));
+    transport.respond_to_graphql_json(subscriptions(&[("Basic", "ACTIVE"), ("Pro", "CANCELLED")]));
     let ctx = context(transport.clone(), ShopifyEndpoints::new(), Some(cwd.clone())).await;
     assert_eq!(ctx.app.billing_source(), BillingSource::AdminApi);
 
@@ -270,7 +270,7 @@ async fn a_page_that_needs_a_plan_answers_402_with_the_pricing_page() {
     // Any plan is enough for the action.
     assert_eq!(act(&ctx, "export").await, (200, json!({ "shop": TEST_SHOP })));
 
-    transport.respond_json(subscriptions(&[]));
+    transport.respond_to_graphql_json(subscriptions(&[]));
     let (status, body) = act(&ctx, "export").await;
     assert_eq!(status, 402);
     assert_eq!(body["error"], "Choose a plan to use this feature");
@@ -289,7 +289,7 @@ async fn a_page_that_needs_a_plan_answers_402_with_the_pricing_page() {
     assert_eq!(toast(&refused), None);
 
     // The Admin API is asked at each check: nothing is kept.
-    transport.respond_json(subscriptions(&[("Plus", "ACTIVE")]));
+    transport.respond_to_graphql_json(subscriptions(&[("Plus", "ACTIVE")]));
     assert_eq!(
         load(&ctx, "report").await,
         (200, json!({ "plan": "Plus", "handle": "plus" }))
@@ -305,7 +305,7 @@ async fn a_page_that_needs_a_plan_answers_402_with_the_pricing_page() {
 async fn without_a_handle_the_pricing_page_is_an_error_that_says_to_add_it() {
     let cwd = project(None);
     let transport = MockTransport::new();
-    transport.respond_json(subscriptions(&[]));
+    transport.respond_to_graphql_json(subscriptions(&[]));
     let ctx = context(transport.clone(), ShopifyEndpoints::new(), Some(cwd.clone())).await;
 
     // The client ID does not take the place of the handle.
@@ -346,7 +346,7 @@ async fn without_a_handle_the_pricing_page_is_an_error_that_says_to_add_it() {
 #[tokio::test]
 async fn a_failure_of_shopify_is_not_a_missing_plan() {
     let transport = MockTransport::new();
-    transport.respond_with(|_| {
+    transport.respond_to_graphql(|_| {
         Ok(MockTransport::json(
             200,
             json!({ "errors": [{ "message": "Throttled" }] }),
@@ -363,7 +363,7 @@ async fn a_failure_of_shopify_is_not_a_missing_plan() {
 async fn the_pricing_page_is_at_the_admin_origin_and_names_the_app_by_its_handle() {
     let cwd = project(Some("demo-app"));
     let transport = MockTransport::new();
-    transport.respond_json(subscriptions(&[]));
+    transport.respond_to_graphql_json(subscriptions(&[]));
     let endpoints = ShopifyEndpoints::new().admin_origin("http://localhost:9393");
     let ctx = context(transport.clone(), endpoints, Some(cwd.clone())).await;
 
@@ -414,7 +414,7 @@ async fn the_pricing_page_is_at_the_admin_origin_and_names_the_app_by_its_handle
     );
 
     // Read from a flow, a webhook or a route the same way.
-    transport.respond_json(subscriptions(&[("Pro", "ACTIVE")]));
+    transport.respond_to_graphql_json(subscriptions(&[("Pro", "ACTIVE")]));
     let client = ctx.app.shopify_client(TEST_SHOP, "default");
     let subscriptions = client.active_subscriptions().await.unwrap();
     assert!(subscriptions.has_plan(&["pro"]));
@@ -553,7 +553,7 @@ async fn a_shop_the_partner_api_does_not_know_is_an_error_and_a_429_is_sent_agai
     );
     let sent = Arc::new(AtomicUsize::new(0));
     let counter = sent.clone();
-    transport.respond_with(move |_| {
+    transport.respond_to_graphql(move |_| {
         Ok(match counter.fetch_add(1, Ordering::SeqCst) {
             0 => MockTransport::json(429, json!({ "errors": [{ "message": "Too many requests" }] })),
             _ => MockTransport::json(200, json!({ "data": { "activeSubscription": null } })),
@@ -632,7 +632,7 @@ async fn with_the_partner_api_active_subscriptions_warns_once_where_it_is_called
 #[tokio::test]
 async fn without_the_partner_api_active_subscriptions_does_not_warn() {
     let transport = MockTransport::new();
-    transport.respond_json(subscriptions(&[("Pro", "ACTIVE")]));
+    transport.respond_to_graphql_json(subscriptions(&[("Pro", "ACTIVE")]));
     let ctx = context(transport, ShopifyEndpoints::new(), None).await;
     let logs = LogCapture::start().await;
 
@@ -841,12 +841,12 @@ async fn plan_among_is_the_check_of_require_plan_without_the_402() {
 #[tokio::test]
 async fn plan_among_reads_the_admin_api_without_the_partner_api() {
     let transport = MockTransport::new();
-    transport.respond_json(subscriptions(&[("Pro", "ACTIVE")]));
+    transport.respond_to_graphql_json(subscriptions(&[("Pro", "ACTIVE")]));
     let ctx = context(transport.clone(), ShopifyEndpoints::new(), None).await;
     let client = ctx.app.shopify_client(TEST_SHOP, "default");
     let plan = client.plan_among(&["pro"]).await.unwrap().unwrap();
     assert_eq!((plan.name.as_str(), plan.source()), ("Pro", BillingSource::AdminApi));
-    transport.respond_json(subscriptions(&[]));
+    transport.respond_to_graphql_json(subscriptions(&[]));
     assert!(client.plan_among(&[]).await.unwrap().is_none());
     ctx.shutdown().await.unwrap();
 }

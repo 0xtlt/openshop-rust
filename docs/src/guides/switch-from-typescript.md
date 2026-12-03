@@ -105,6 +105,14 @@ running anything, and at startup logs two warnings for what step 1 missed:
 A run that a TypeScript worker held is claimed by a Rust worker once its lease
 expires, like the run of any worker that stopped. If it has used all its
 attempts, it fails as abandoned instead.
-The `drizzle` schema and its `__drizzle_migrations` table are left in place:
-the TypeScript version can still start on this database if you go back, since
-it reads columns by name and reads `jsonb` like `json`.
+The `drizzle` schema and its `__drizzle_migrations` table stay in place.
+On rollback, TypeScript can read the expanded schema because Drizzle selects
+columns by name and reads `jsonb` like `json`.
+
+TypeScript cannot refresh the expiring offline token pairs issued by Rust.
+Its OAuth and client credentials writes replace `access_token` alone, leaving
+Rust's refresh token and expiry columns behind. Before redeploying Rust, clear
+`refresh_token`, `access_token_expires_at`, and `refresh_token_expires_at` for
+installations whose access token TypeScript replaced, or re-authenticate those
+shops to store a fresh pair. Shops that still hold a Rust-issued access token
+need a new pair if their old pair has expired or been revoked.

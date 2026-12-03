@@ -181,7 +181,7 @@ async fn complete_installation(
     callback: SignedQuery,
 ) -> ApiResult {
     app.crypto().can_encrypt()?;
-    let mut tx = offline::installation_turn(app.db(), &shopify_app.handle, &shop).await?;
+    let mut tx = app.installation_locks().turn(&shopify_app.handle, &shop).await?;
     let token = match shopify_app.oauth.exchange_code_expiring(&callback).await {
         Ok(token) => token,
         // What Shopify answered; a request that did not reach it is the server's error.
@@ -252,7 +252,7 @@ pub(crate) async fn mark_uninstalled(
     shop: &str,
     token: Option<&str>,
 ) -> anyhow::Result<bool> {
-    let mut tx = offline::installation_turn(app.db(), shopify_app, shop).await?;
+    let mut tx = app.installation_locks().turn(shopify_app, shop).await?;
     let marked = sqlx::query(
         "UPDATE installations SET uninstalled_at = now(), access_token = NULL, refresh_token = NULL, \
            access_token_expires_at = NULL, refresh_token_expires_at = NULL \

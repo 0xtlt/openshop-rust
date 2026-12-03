@@ -240,7 +240,7 @@ fn assert_pair(ctx: &TestContext, row: &InstallationRow, access: &str, refresh: 
 async fn shopify_access_token_header(ctx: &TestContext, shop: &str) -> String {
     ctx.transport.clear();
     ctx.transport
-        .respond_json(json!({ "data": { "shop": { "name": "Test" } } }));
+        .respond_to_graphql_json(json!({ "data": { "shop": { "name": "Test" } } }));
     let client = ctx.app.shopify_client(shop, "default");
     client.graphql("{ shop { name } }", ()).await.unwrap();
 
@@ -1739,6 +1739,109 @@ async fn an_unsupported_legacy_exchange_keeps_the_existing_token(ctx: &TestConte
     assert!(row.refresh_token.is_none());
     assert!(row.access_token_expires_at.is_none());
     assert!(row.refresh_token_expires_at.is_none());
+}
+
+#[openshop::test(single_app())]
+async fn an_ambiguous_migration_keeps_the_legacy_token_for_the_next_exchange(ctx: &TestContext) {
+    seed_installation(ctx, "default", SHOP, None, Some("legacy-access")).await;
+    let client = ctx.app.shopify_client(SHOP, "default");
+    for (status, delay) in [(503, Duration::ZERO), (200, Duration::from_secs(6))] {
+        ctx.transport.clear();
+        ctx.transport.delay_responses(delay);
+        ctx.transport.respond_with(move |request| {
+            if request.url.ends_with("/admin/oauth/access_token") {
+                assert_eq!(request.body["subject_token"], "legacy-access");
+                return Ok(MockTransport::json(
+                    status,
+                    offline_pair("migrated-access", "migrated-refresh", "read_products"),
+                ));
+            }
+            Ok(MockTransport::json(401, json!({"errors": "token retired"})))
+        });
+        assert!(client.graphql("{ shop { name } }", ()).await.is_err());
+        let requests = ctx.transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].url.ends_with("/admin/oauth/access_token"));
+        let row = installation(ctx, "default", SHOP).await;
+        assert_eq!(row.access_token.as_deref(), Some("legacy-access"));
+        assert!(row.refresh_token.is_none());
+        assert!(row.uninstalled_at.is_none());
+    }
+
+    ctx.transport.delay_responses(Duration::ZERO);
+    ctx.transport.respond_with(|request| {
+        assert_eq!(request.body["subject_token"], "legacy-access");
+        Ok(MockTransport::json(
+            200,
+            offline_pair("migrated-access", "migrated-refresh", "read_products"),
+        ))
+    });
+    assert_eq!(
+        client.api().await.unwrap().access_token().await.unwrap(),
+        "migrated-access"
+    );
+    assert_pair(
+        ctx,
+        &installation(ctx, "default", SHOP).await,
+        "migrated-access",
+        "migrated-refresh",
+    );
+}
+
+#[openshop::test(single_app())]
+async fn a_terminal_refresh_rejection_is_replaced_by_the_next_verified_session(ctx: &TestContext) {
+    use openshop::shopify_api::OAuthErrorCode;
+
+    for (status, code) in [
+        (400, OAuthErrorCode::InvalidGrant),
+        (401, OAuthErrorCode::InvalidRequest),
+    ] {
+        let mut pair = offline_pair("old-access", "rejected-refresh", "read_products");
+        pair["expires_in"] = json!(0);
+        ctx.transport.respond_json(pair);
+        assert_eq!(ctx.get("/api/flows").send().await.unwrap().status(), 200);
+        let original = installation(ctx, "default", SHOP).await;
+        assert!(original.refresh_token_expires_at.unwrap() > Timestamp::now());
+
+        for (status, expected, invalidated) in [(503, None, false), (status, Some(code), true)] {
+            ctx.transport.respond_with(move |request| {
+                assert_eq!(request.body["refresh_token"], "rejected-refresh");
+                let error = expected
+                    .and_then(OAuthErrorCode::as_str)
+                    .unwrap_or("echoed-refresh-secret");
+                Ok(MockTransport::json(
+                    status,
+                    json!({"error": error, "error_description": "echoed-refresh-secret"}),
+                ))
+            });
+            let sdk = ctx.app.shopify_client(SHOP, "default").api().await.unwrap();
+            let error = sdk.access_token().await.unwrap_err();
+            assert_eq!(error.oauth_code(), expected);
+            assert!(!format!("{error:?}").contains("echoed-refresh-secret"));
+            let row = installation(ctx, "default", SHOP).await;
+            assert_eq!(row.access_token, original.access_token);
+            assert_eq!(row.refresh_token.is_none(), invalidated);
+            assert_eq!(row.refresh_token_expires_at.is_none(), invalidated);
+            assert!(row.uninstalled_at.is_none());
+        }
+    }
+
+    ctx.transport.clear();
+    ctx.transport.respond_with(|request| {
+        assert_eq!(request.body["grant_type"], TOKEN_EXCHANGE);
+        Ok(MockTransport::json(
+            200,
+            offline_pair("new-access", "new-refresh", "read_products"),
+        ))
+    });
+    assert_eq!(ctx.get("/api/flows").send().await.unwrap().status(), 200);
+    assert_eq!(ctx.transport.requests().len(), 1);
+    assert_pair(
+        ctx,
+        &installation(ctx, "default", SHOP).await,
+        "new-access",
+        "new-refresh",
+    );
 }
 
 #[openshop::test(single_app())]

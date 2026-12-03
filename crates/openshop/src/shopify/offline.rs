@@ -1,16 +1,17 @@
 //! Expiring offline credentials, stored in the installation row.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use shopify_api::transport::{BoxFuture, StreamingResponse};
-use shopify_api::{Auth, ShopDomain, Shopify, TokenData, TokenStore};
-use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
-use tokio::sync::Mutex;
+use shopify_api::{Auth, OAuthErrorCode, ShopDomain, Shopify, TokenData, TokenStore};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
-use super::token_exchange::TIMEOUT;
+use super::token_exchange::{ShopTurns, TIMEOUT, Turn};
 use crate::Timestamp;
 use crate::app::OpenShop;
 use crate::runtime::transport::{HttpRequest, HttpResponse, Method, Transport, TransportError, USER_AGENT};
@@ -83,16 +84,68 @@ pub(crate) async fn load(
 }
 
 /// Acquiring a pair retires the previous refresh token at Shopify. Keep the
-/// same database lock from reading the installation through saving a new pair,
-/// across both refreshes and acquisitions, including an installation's first write.
-pub(crate) async fn installation_turn(db: &PgPool, app: &str, shop: &str) -> Result<Transaction<'static, Postgres>> {
-    let mut tx = db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1 || ':' || $2, 0))")
-        .bind(app)
-        .bind(shop)
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
+/// database lock through saving the pair, including an installation's first write.
+#[derive(Clone)]
+pub(crate) struct InstallationLocks {
+    db: PgPool,
+    shops: ShopTurns,
+    slots: Arc<Semaphore>,
+}
+
+impl InstallationLocks {
+    pub(crate) fn new(db: PgPool) -> Self {
+        // Use at most half the pool, capped at four connections. A one-connection
+        // pool must still allow exchanges.
+        let slots = (db.options().get_max_connections() / 2).clamp(1, 4) as usize;
+        Self {
+            db,
+            shops: ShopTurns::default(),
+            slots: Arc::new(Semaphore::new(slots)),
+        }
+    }
+
+    pub(crate) async fn turn(&self, app: &str, shop: &str) -> Result<InstallationTurn> {
+        let shop_turn = self.shops.turn(app, shop).await;
+        let slot = self.slots.clone().acquire_owned().await?;
+        let mut tx = self.db.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *tx).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array('installations'::regclass::oid, $1::text, $2::text)::text, 0))")
+            .bind(app)
+            .bind(shop)
+            .execute(&mut *tx)
+            .await?;
+        Ok(InstallationTurn {
+            tx,
+            _slot: slot,
+            _shop: shop_turn,
+        })
+    }
+}
+
+pub(crate) struct InstallationTurn {
+    tx: Transaction<'static, Postgres>,
+    _slot: OwnedSemaphorePermit,
+    _shop: Turn,
+}
+
+impl InstallationTurn {
+    pub(crate) async fn commit(self) -> Result<(), sqlx::Error> {
+        self.tx.commit().await
+    }
+}
+
+impl Deref for InstallationTurn {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl DerefMut for InstallationTurn {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
 }
 
 struct EncryptedPair {
@@ -128,7 +181,7 @@ impl EncryptedPair {
 
 /// Stores a pair obtained from a staff session or an OAuth callback.
 pub(crate) async fn install(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut InstallationTurn,
     crypto: &Crypto,
     app: &str,
     shop: &str,
@@ -161,7 +214,7 @@ pub(crate) async fn install(
 
 #[derive(Clone)]
 struct Installation {
-    db: PgPool,
+    locks: InstallationLocks,
     crypto: Crypto,
     app: String,
     shop: ShopDomain,
@@ -170,29 +223,41 @@ struct Installation {
 impl Installation {
     fn new(app: &OpenShop, handle: &str, shop: ShopDomain) -> Self {
         Self {
-            db: app.db().clone(),
+            locks: app.installation_locks().clone(),
             crypto: app.crypto().clone(),
             app: handle.to_string(),
             shop,
         }
     }
 
-    async fn turn(&self) -> Result<Transaction<'static, Postgres>> {
-        installation_turn(&self.db, &self.app, self.shop.as_str()).await
+    async fn turn(&self) -> Result<InstallationTurn> {
+        self.locks.turn(&self.app, self.shop.as_str()).await
     }
 
-    async fn current(&self, tx: &mut Transaction<'_, Postgres>) -> Result<Option<Stored>> {
+    async fn current(&self, tx: &mut InstallationTurn) -> Result<Option<Stored>> {
         load(&mut **tx, &self.crypto, &self.app, self.shop.as_str()).await
+    }
+
+    async fn invalidate_refresh(&self, mut tx: InstallationTurn, rejected: &str) -> Result<()> {
+        // Keep the access credential marked as expiring so it cannot be
+        // mistaken for a legacy token, and make the next staff session renew it.
+        sqlx::query(
+            "UPDATE installations SET refresh_token = NULL, refresh_token_expires_at = NULL, \
+               access_token_expires_at = LEAST(access_token_expires_at, now()) \
+             WHERE app_handle = $1 AND shop = $2 AND uninstalled_at IS NULL AND refresh_token = $3",
+        )
+        .bind(&self.app)
+        .bind(self.shop.as_str())
+        .bind(rejected)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Updates an active installation only while it still holds the token
     /// that was exchanged. A retry after an uncertain commit can see its own pair.
-    async fn replace(
-        &self,
-        mut tx: Transaction<'_, Postgres>,
-        previous: &StoredPair,
-        token: &TokenData,
-    ) -> Result<StoredPair> {
+    async fn replace(&self, mut tx: InstallationTurn, previous: &StoredPair, token: &TokenData) -> Result<StoredPair> {
         let pair = EncryptedPair::new(&self.crypto, token)?;
         let changed = sqlx::query(
             "UPDATE installations SET access_token = $4, refresh_token = $5, access_token_expires_at = $6, \
@@ -291,6 +356,41 @@ impl OfflineResponse {
     }
 }
 
+#[derive(Deserialize)]
+struct OAuthRejection {
+    error: String,
+}
+
+impl OAuthRejection {
+    fn read(response: &HttpResponse) -> Option<Self> {
+        serde_json::from_slice(&response.body).ok()
+    }
+
+    fn allowed_code(&self) -> Option<&'static str> {
+        [
+            OAuthErrorCode::InvalidRequest,
+            OAuthErrorCode::InvalidClient,
+            OAuthErrorCode::InvalidGrant,
+            OAuthErrorCode::UnauthorizedClient,
+            OAuthErrorCode::UnsupportedGrantType,
+            OAuthErrorCode::InvalidScope,
+            OAuthErrorCode::InvalidSubjectToken,
+            OAuthErrorCode::ShopNotPermitted,
+        ]
+        .into_iter()
+        .filter_map(OAuthErrorCode::as_str)
+        .find(|&code| code == self.error)
+    }
+}
+
+fn migration_declined(response: &HttpResponse) -> bool {
+    (400..500).contains(&response.status)
+        && !matches!(response.status, 408 | 429)
+        && OAuthRejection::read(response).is_some_and(|rejection| {
+            rejection.allowed_code().is_some() || rejection.error == "invalid_requested_token_type"
+        })
+}
+
 /// Attempts Shopify's offline-to-expiring exchange on its first Admin API use.
 /// Older shops or stand-ins that refuse the exchange keep their existing token.
 pub(crate) async fn migrate(
@@ -300,7 +400,6 @@ pub(crate) async fn migrate(
 ) -> Result<Option<Stored>> {
     let installation = Installation::new(app, &resolved.handle, shop.clone());
     let exchanges = &app.client_credentials().legacy_exchanges;
-    let _turn = exchanges.turn(&resolved.handle, shop.as_str()).await;
     let mut tx = installation.turn().await?;
     let Some(mut current) = installation.current(&mut tx).await? else {
         return Ok(None);
@@ -316,9 +415,10 @@ pub(crate) async fn migrate(
         return Ok(Some(current));
     };
 
-    if exchanges.held_back(&resolved.handle, shop.as_str()) || app.crypto().can_encrypt().is_err() {
+    if exchanges.held_back(&resolved.handle, shop.as_str()) {
         return Ok(Some(current));
     }
+    app.crypto().can_encrypt()?;
 
     let origin = resolved.oauth.admin_origin();
     let host = origin.map_or_else(|| format!("https://{shop}"), |origin| origin.as_str().to_string());
@@ -340,16 +440,24 @@ pub(crate) async fn migrate(
         request = request.with_header("X-Forwarded-Host", shop.as_str());
     }
     request.timeout = Some(TIMEOUT);
-    let response = tokio::time::timeout(TIMEOUT, app.transport().send(request)).await;
-    let Some(pair) = response
-        .ok()
-        .and_then(std::result::Result::ok)
-        .filter(HttpResponse::is_success)
-        .as_ref()
-        .and_then(OfflineResponse::read)
-    else {
+    let response = tokio::time::timeout(TIMEOUT, app.transport().send(request))
+        .await
+        .map_err(|_| anyhow::anyhow!("[openshop] The offline token migration timed out"))?
+        .map_err(|_| anyhow::anyhow!("[openshop] Could not reach Shopify for offline token migration"))?;
+    if migration_declined(&response) {
         exchanges.hold_back(&resolved.handle, shop.as_str());
         return Ok(Some(current));
+    }
+    // Shopify may have migrated the legacy token already. Keep it for an
+    // Option 2 retry and stop before sending it to the Admin API.
+    if !response.is_success() {
+        bail!(
+            "[openshop] The offline token migration returned HTTP {}",
+            response.status
+        );
+    }
+    let Some(pair) = OfflineResponse::read(&response) else {
+        bail!("[openshop] Shopify did not return a complete expiring offline token");
     };
     let token = pair.into_token();
     let previous = StoredPair {
@@ -378,7 +486,7 @@ struct RefreshState {
 }
 
 enum Pending {
-    Write(Transaction<'static, Postgres>, StoredPair),
+    Write(InstallationTurn, StoredPair),
     /// The pair returned to the SDK was already persisted by another client.
     Stored(String),
     /// The SDK will retry a failed save before using the pair.
@@ -427,7 +535,7 @@ impl Refresh {
             .json()
             .ok_or_else(|| anyhow::anyhow!("Invalid Shopify refresh request"))?;
         if state.ciphertext != ciphertext || fields["refresh_token"].as_str() != current.refresh_token.as_deref() {
-            if !current.expires_within(std::time::Duration::from_secs(5))
+            if !current.expires_within(TIMEOUT)
                 && let Some(pair) = OfflineResponse::from_token(current.clone())
             {
                 state.pending = Some(Pending::Stored(ciphertext));
@@ -440,10 +548,22 @@ impl Refresh {
         if !current.can_refresh() {
             bail!("[openshop] The installation needs a new offline token from a merchant session or OAuth");
         }
-        let response = self.transport.send(request).await?;
+        request.timeout = Some(TIMEOUT);
+        let response = tokio::time::timeout(TIMEOUT, self.transport.send(request)).await??;
         if !response.is_success() {
-            // The endpoint may echo credentials in its response, including in an error code.
-            return Ok(HttpResponse::new(response.status, Vec::new()));
+            let code = OAuthRejection::read(&response).and_then(|rejection| rejection.allowed_code());
+            // Shopify uses 401 invalid_request for expired or retired refresh tokens.
+            if (matches!(response.status, 400 | 401) && code == Some("invalid_grant")
+                || response.status == 401 && code == Some("invalid_request"))
+                && let Some(rejected) = refresh_ciphertext.as_deref()
+            {
+                self.installation.invalidate_refresh(tx, rejected).await?;
+            }
+            // The endpoint can echo credentials anywhere in the body.
+            let body = code.map_or_else(Vec::new, |code| {
+                serde_json::json!({"error": code}).to_string().into_bytes()
+            });
+            return Ok(HttpResponse::new(response.status, body));
         }
         let Some(pair) = OfflineResponse::read(&response) else {
             bail!("[openshop] Shopify did not return a complete expiring offline token");
@@ -511,9 +631,120 @@ impl TokenStore for Refresh {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Waker};
+
     use serde_json::json;
+    use sqlx::postgres::PgPoolOptions;
 
     use super::*;
+    use crate::testing::TestDb;
+
+    #[tokio::test]
+    async fn installation_turns_coalesce_before_using_pool_slots() {
+        let db = TestDb::create().await.unwrap();
+        let locks = InstallationLocks::new(db.pool.clone());
+        let first = locks.turn("default", "a.myshopify.com").await.unwrap();
+        let mut same_shop = std::pin::pin!(locks.turn("default", "a.myshopify.com"));
+        assert!(
+            same_shop
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(locks.slots.available_permits(), 3);
+
+        let mut other_shops = Vec::new();
+        for shop in ["b.myshopify.com", "c.myshopify.com", "d.myshopify.com"] {
+            other_shops.push(locks.turn("default", shop).await.unwrap());
+        }
+        let mut over_limit = std::pin::pin!(locks.turn("default", "e.myshopify.com"));
+        assert!(
+            over_limit
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(db.pool.num_idle(), 0);
+        assert_eq!(db.pool.size(), 4);
+        sqlx::query("SELECT 1").execute(&db.pool).await.unwrap();
+
+        drop(other_shops);
+        first.commit().await.unwrap();
+        same_shop.await.unwrap().commit().await.unwrap();
+        over_limit.await.unwrap().commit().await.unwrap();
+        db.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_refresh_cannot_clear_a_different_stored_refresh_token() {
+        let db = TestDb::create().await.unwrap();
+        let installation = Installation {
+            locks: InstallationLocks::new(db.pool.clone()),
+            crypto: Crypto::new(None, true),
+            app: "default".into(),
+            shop: ShopDomain::new("a.myshopify.com").unwrap(),
+        };
+        let mut tx = installation.turn().await.unwrap();
+        let pair = OfflineResponse {
+            access_token: "access".into(),
+            refresh_token: "rotated-refresh".into(),
+            expires_in: 3600,
+            refresh_token_expires_in: 7200,
+            scope: None,
+        }
+        .into_token();
+        install(
+            &mut tx,
+            &installation.crypto,
+            &installation.app,
+            installation.shop.as_str(),
+            &pair,
+            false,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        installation
+            .invalidate_refresh(installation.turn().await.unwrap(), "rejected-refresh")
+            .await
+            .unwrap();
+        let mut tx = installation.turn().await.unwrap();
+        let current = installation.current(&mut tx).await.unwrap().unwrap().token.unwrap();
+        assert_eq!(current.refresh_token.as_deref(), Some("rotated-refresh"));
+        assert!(current.can_refresh());
+        tx.commit().await.unwrap();
+        db.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_same_installations_relation_locks_across_search_paths() {
+        let db = TestDb::create().await.unwrap();
+        let path = format!("pg_catalog, {}", db.schema);
+        let alternate = PgPoolOptions::new()
+            .connect_with((*db.pool.connect_options()).clone().options([("search_path", path)]))
+            .await
+            .unwrap();
+        let first = InstallationLocks::new(db.pool.clone());
+        let second = InstallationLocks::new(alternate.clone());
+        let holder = first.turn("default", "a.myshopify.com").await.unwrap();
+        let Err(error) = second.turn("default", "a.myshopify.com").await else {
+            panic!("the second pool acquired the held installation lock");
+        };
+        let error = error.downcast_ref::<sqlx::Error>().unwrap();
+        assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("55P03"));
+
+        holder.commit().await.unwrap();
+        second
+            .turn("default", "a.myshopify.com")
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        alternate.close().await;
+        db.cleanup().await.unwrap();
+    }
 
     #[test]
     fn legacy_exchange_and_refresh_require_a_complete_pair() {

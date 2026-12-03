@@ -193,15 +193,17 @@ impl ShopifyClient {
                     ciphertext,
                     ..
                 }),
-            ) if token.refresh_token.is_none() => Resolved::Stored {
-                client: configured
-                    .oauth
-                    .builder(&domain)
-                    .access_token(token.access_token.clone())
-                    .build()?,
-                ciphertext: ciphertext.filter(|_| token.expires_at.is_none()),
-                token: token.access_token,
-            },
+            ) if token.refresh_token.is_none() && !token.expires_within(std::time::Duration::ZERO) => {
+                Resolved::Stored {
+                    client: configured
+                        .oauth
+                        .builder(&domain)
+                        .access_token(token.access_token.clone())
+                        .build()?,
+                    ciphertext: ciphertext.filter(|_| token.expires_at.is_none()),
+                    token: token.access_token,
+                }
+            }
             _ => Resolved::None,
         };
         // A shop without a token may have one at the next request: a grant

@@ -7,7 +7,6 @@ use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::json;
 use shopify_api::oauth::{RequestedToken, SessionToken};
-use sqlx::{Postgres, Transaction};
 
 use super::http::{header, json_error};
 use super::jwt::{is_staff_subject, read_jwt_audience};
@@ -17,7 +16,7 @@ use crate::app::OpenShop;
 use crate::runtime::{logger, report};
 use crate::shopify::client::ShopifyClient;
 use crate::shopify::client_credentials::Grant;
-use crate::shopify::offline::{self, Stored};
+use crate::shopify::offline::{self, InstallationTurn, Stored};
 use crate::shopify::token_exchange::TIMEOUT;
 
 /// The authenticated shop of an Admin API request.
@@ -191,30 +190,25 @@ async fn exchange_once(
     if exchanges.held_back(&shopify_app.handle, shop) {
         return Ok(Exchange::Failed);
     }
-    let _turn = exchanges.turn(&shopify_app.handle, shop).await;
+    let mut tx = app.installation_locks().turn(&shopify_app.handle, shop).await?;
     // What the request that had the turn did is what this one needs.
     if exchanges.held_back(&shopify_app.handle, shop) {
         return Ok(Exchange::Failed);
     }
-    let mut tx = offline::installation_turn(app.db(), &shopify_app.handle, shop).await?;
     let current = offline::load(&mut *tx, app.crypto(), &shopify_app.handle, shop).await?;
     if current.as_ref() != seen {
         return Ok(Exchange::Done);
     }
     app.crypto().can_encrypt()?;
     // Shopify can retire the previous pair as soon as the exchange succeeds.
-    let outcome = tokio::spawn(exchange_and_store(
+    tokio::spawn(exchange_and_store(
         app.clone(),
         shopify_app.clone(),
         shop.to_string(),
         session.clone(),
         tx,
     ))
-    .await??;
-    if !matches!(outcome, Exchange::Done) {
-        exchanges.hold_back(&shopify_app.handle, shop);
-    }
-    Ok(outcome)
+    .await?
 }
 
 async fn exchange_and_store(
@@ -222,7 +216,7 @@ async fn exchange_and_store(
     shopify_app: ResolvedShopifyApp,
     shop: String,
     session: SessionToken,
-    mut tx: Transaction<'static, Postgres>,
+    mut tx: InstallationTurn,
 ) -> anyhow::Result<Exchange> {
     let exchanged = tokio::time::timeout(
         TIMEOUT,
@@ -231,25 +225,25 @@ async fn exchange_and_store(
             .exchange_session_token(&session, RequestedToken::ExpiringOffline),
     )
     .await;
-    match exchanged {
+    let outcome = match exchanged {
         Ok(Ok(token)) => {
             match offline::install(&mut tx, app.crypto(), &shopify_app.handle, &shop, &token, false).await {
                 Ok(()) => {
                     tx.commit().await?;
                     app.client_credentials().forget(&shopify_app.handle, &shop);
                     logger::info(format!("[openshop] Token exchange successful for {shop}"));
-                    Ok(Exchange::Done)
+                    return Ok(Exchange::Done);
                 }
                 Err(error) => {
                     logger::warn(format!("{error:#}"));
-                    Ok(Exchange::Failed)
+                    Exchange::Failed
                 }
             }
         }
-        Ok(Err(shopify_api::Error::Auth { .. })) => Ok(Exchange::Failed),
+        Ok(Err(shopify_api::Error::Auth { .. })) => Exchange::Failed,
         Ok(Err(error)) => {
             logger::warn(format!("{error:#}"));
-            Ok(Exchange::Failed)
+            Exchange::Failed
         }
         Err(_) => {
             logger::warn(format!(
@@ -257,7 +251,9 @@ async fn exchange_and_store(
                 shopify_app.handle,
                 TIMEOUT.as_secs()
             ));
-            Ok(Exchange::TimedOut)
+            Exchange::TimedOut
         }
-    }
+    };
+    app.client_credentials().exchanges.hold_back(&shopify_app.handle, &shop);
+    Ok(outcome)
 }

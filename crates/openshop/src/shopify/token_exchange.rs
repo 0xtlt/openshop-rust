@@ -33,20 +33,23 @@ pub(crate) const HOLD_BACK: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct TokenExchanges {
-    /// The shops whose exchange is out, or waited for: the lock of a shop is
-    /// dropped from the map once nobody holds or waits for it.
-    turns: StdMutex<HashMap<AppShop, Arc<Mutex<()>>>>,
     /// Until when each app and shop that failed is held back.
     held: StdMutex<HashMap<AppShop, Instant>>,
 }
 
-/// The turn of an app and shop to ask Shopify; given up when dropped. It
+/// The lock of a shop is dropped once nobody holds or waits for it.
+#[derive(Clone, Default)]
+pub(crate) struct ShopTurns(Arc<StdMutex<ShopLocks>>);
+
+type ShopLocks = HashMap<AppShop, Arc<Mutex<()>>>;
+
+/// The turn of an app and shop; given up when dropped. It
 /// exists from the moment the turn is asked for, so that a request cancelled
 /// while it waits still cleans up after itself.
-pub(crate) struct Turn<'a> {
-    exchanges: &'a TokenExchanges,
+pub(crate) struct Turn {
+    turns: ShopTurns,
     key: AppShop,
-    lock: Arc<Mutex<()>>,
+    lock: Option<Arc<Mutex<()>>>,
     guard: Option<OwnedMutexGuard<()>>,
 }
 
@@ -66,29 +69,30 @@ impl TokenExchanges {
         held.retain(|_, held_until| now < *held_until);
         held.insert(app_shop(shopify_app, shop), now + HOLD_BACK);
     }
+}
 
+impl ShopTurns {
     /// Waits for the turn of this app and shop.
-    pub async fn turn(&self, shopify_app: &str, shop: &str) -> Turn<'_> {
+    pub async fn turn(&self, shopify_app: &str, shop: &str) -> Turn {
         let key = app_shop(shopify_app, shop);
-        let lock = locked(&self.turns).entry(key.clone()).or_default().clone();
+        let lock = locked(&self.0).entry(key.clone()).or_default().clone();
         let mut turn = Turn {
-            exchanges: self,
+            turns: self.clone(),
             key,
-            lock,
+            lock: Some(lock.clone()),
             guard: None,
         };
-        turn.guard = Some(turn.lock.clone().lock_owned().await);
+        turn.guard = Some(lock.lock_owned().await);
         turn
     }
 }
 
-impl Drop for Turn<'_> {
+impl Drop for Turn {
     fn drop(&mut self) {
-        // Released before the count: what is left is the map, this turn, and
-        // the turns of the requests that wait.
         drop(self.guard.take());
-        let mut turns = locked(&self.exchanges.turns);
-        if turns.get(&self.key).is_some_and(|lock| Arc::strong_count(lock) == 2) {
+        let mut turns = locked(&self.turns.0);
+        drop(self.lock.take());
+        if turns.get(&self.key).is_some_and(|lock| Arc::strong_count(lock) == 1) {
             turns.remove(&self.key);
         }
     }
@@ -100,41 +104,41 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_is_forgotten_once_nobody_waits_for_it() {
-        let exchanges = TokenExchanges::default();
-        let first = exchanges.turn("default", "a.myshopify.com").await;
-        let other = exchanges.turn("default", "b.myshopify.com").await;
-        assert_eq!(locked(&exchanges.turns).len(), 2);
+        let turns = ShopTurns::default();
+        let first = turns.turn("default", "a.myshopify.com").await;
+        let other = turns.turn("default", "b.myshopify.com").await;
+        assert_eq!(locked(&turns.0).len(), 2);
         drop(other);
-        assert_eq!(locked(&exchanges.turns).len(), 1);
+        assert_eq!(locked(&turns.0).len(), 1);
         drop(first);
-        assert!(locked(&exchanges.turns).is_empty());
+        assert!(locked(&turns.0).is_empty());
     }
 
     #[tokio::test]
     async fn a_turn_waits_for_the_turn_of_the_same_shop_only() {
-        let exchanges = Arc::new(TokenExchanges::default());
-        let first = exchanges.turn("default", "a.myshopify.com").await;
+        let turns = ShopTurns::default();
+        let first = turns.turn("default", "a.myshopify.com").await;
         // Another shop is served at once.
-        drop(exchanges.turn("default", "b.myshopify.com").await);
+        drop(turns.turn("default", "b.myshopify.com").await);
 
         let waiting = tokio::spawn({
-            let exchanges = exchanges.clone();
-            async move { drop(exchanges.turn("default", "a.myshopify.com").await) }
+            let turns = turns.clone();
+            async move { drop(turns.turn("default", "a.myshopify.com").await) }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
         drop(first);
         waiting.await.unwrap();
-        assert!(locked(&exchanges.turns).is_empty());
+        assert!(locked(&turns.0).is_empty());
     }
 
     #[tokio::test]
     async fn a_request_cancelled_while_it_waits_leaves_nothing_behind() {
-        let exchanges = Arc::new(TokenExchanges::default());
-        let first = exchanges.turn("default", "a.myshopify.com").await;
+        let turns = ShopTurns::default();
+        let first = turns.turn("default", "a.myshopify.com").await;
         let waiting = tokio::spawn({
-            let exchanges = exchanges.clone();
-            async move { drop(exchanges.turn("default", "a.myshopify.com").await) }
+            let turns = turns.clone();
+            async move { drop(turns.turn("default", "a.myshopify.com").await) }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -142,7 +146,7 @@ mod tests {
         drop(first);
         waiting.abort();
         let _ = waiting.await;
-        assert!(locked(&exchanges.turns).is_empty());
+        assert!(locked(&turns.0).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

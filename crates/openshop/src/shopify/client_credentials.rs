@@ -51,11 +51,10 @@ use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use shopify_api::transport::BoxFuture;
 use shopify_api::{Auth, ShopDomain, Shopify, TokenData, TokenStore};
-use sqlx::PgPool;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use super::offline::{Stored, installation_turn, stored};
+use super::offline::{InstallationLocks, Stored, stored};
 use super::token_exchange::{HOLD_BACK, TIMEOUT, TokenExchanges};
 use super::{AppShop, app_shop};
 use crate::app::OpenShop;
@@ -419,7 +418,7 @@ impl ClientCredentials {
         }
         let token: HeldToken = Arc::new(StdMutex::new(access));
         let store = InstallationStore {
-            db: app.db().clone(),
+            installations: app.installation_locks().clone(),
             crypto: app.crypto().clone(),
             entries: self.entries.clone(),
             clients: Arc::downgrade(&self.clients),
@@ -572,7 +571,7 @@ struct Seen {
 /// Where a shared client stores the tokens it obtains: the installation row,
 /// encrypted, where it still holds what was seen.
 struct InstallationStore {
-    db: PgPool,
+    installations: InstallationLocks,
     crypto: Crypto,
     entries: Entries,
     /// The registry of the client, which a store that fails leaves.
@@ -600,7 +599,9 @@ impl InstallationStore {
             .crypto
             .encrypt_string(&token.access_token)
             .map_err(|_| unwritten())?;
-        let mut tx = installation_turn(&self.db, &self.shopify_app, shop)
+        let mut tx = self
+            .installations
+            .turn(&self.shopify_app, shop)
             .await
             .map_err(|_| unwritten())?;
         let written: Option<(uuid::Uuid,)> = match &self.grant {

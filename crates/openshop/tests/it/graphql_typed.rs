@@ -32,7 +32,7 @@ fn shopify(ctx: &TestContext) -> ShopifyClient {
 
 /// Makes Shopify answer every operation with `data`.
 fn respond(ctx: &TestContext, data: Value) {
-    ctx.transport.respond_json(json!({ "data": data }));
+    ctx.transport.respond_to_graphql_json(json!({ "data": data }));
 }
 
 /// The body of the last request sent to Shopify.
@@ -203,7 +203,7 @@ async fn an_answer_that_does_not_fit_the_operation_is_an_error(ctx: &TestContext
     assert!(error.to_string().contains("orders.nodes[0]"), "{error}");
 
     ctx.transport
-        .respond_json(json!({ "errors": [{ "message": "Field 'x' doesn't exist" }] }));
+        .respond_to_graphql_json(json!({ "errors": [{ "message": "Field 'x' doesn't exist" }] }));
     let error = shopify
         .execute(graphql!("{ orders(first: 1) { nodes { id name } } }"))
         .await

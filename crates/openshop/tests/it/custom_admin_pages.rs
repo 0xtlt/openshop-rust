@@ -1313,7 +1313,7 @@ async fn store_vault_secret(ctx: &TestContext, app_handle: &str, shop: &str, sec
 
 /// Answers GraphQL calls with the name of the shop they were sent to.
 fn answer_with_shop_name(transport: &MockTransport) {
-    transport.respond_with(|request| {
+    transport.respond_to_graphql(|request| {
         let shop = request
             .url
             .trim_start_matches("https://")
