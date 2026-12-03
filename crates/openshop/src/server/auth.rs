@@ -14,14 +14,15 @@ use axum::routing::{get, post};
 use rand::Rng;
 use serde_json::json;
 use shopify_api::ShopDomain;
-use shopify_api::oauth::AuthorizationRequest;
+use shopify_api::oauth::{AuthorizationRequest, SignedQuery};
 use shopify_api::webhooks::Webhook;
 
 use super::hmac::{constant_time_eq, hmac_sha256};
 use super::http::{ApiResult, json_error, json_response, parse_query};
-use super::shop::store_access_token;
 use super::shop_domain::normalize_shop_domain;
+use super::shopify_apps::ResolvedShopifyApp;
 use crate::app::OpenShop;
+use crate::shopify::offline;
 
 /// A 302 redirect.
 pub(crate) fn redirect(location: &str) -> Response {
@@ -169,19 +170,41 @@ async fn callback(State(app): State<OpenShop>, headers: HeaderMap, RawQuery(raw)
         return Ok(json_error(StatusCode::UNAUTHORIZED, "Invalid state/nonce"));
     }
 
-    let token = match shopify_app.oauth.exchange_code(&callback).await {
+    // Once Shopify accepts the code, persist its pair even if the browser disconnects.
+    tokio::spawn(complete_installation(app.clone(), shopify_app.clone(), shop, callback)).await?
+}
+
+async fn complete_installation(
+    app: OpenShop,
+    shopify_app: ResolvedShopifyApp,
+    shop: String,
+    callback: SignedQuery,
+) -> ApiResult {
+    app.crypto().can_encrypt()?;
+    let mut tx = app.installation_locks().turn(&shopify_app.handle, &shop).await?;
+    let token = match shopify_app.oauth.exchange_code_expiring(&callback).await {
         Ok(token) => token,
         // What Shopify answered; a request that did not reach it is the server's error.
         Err(error @ shopify_api::Error::Auth { .. }) => {
+            let reason = error.token_endpoint_status().map_or_else(
+                || "Shopify returned an invalid token response".to_string(),
+                |status| {
+                    let code = error.oauth_code().and_then(|code| code.as_str());
+                    let detail = code.map_or_else(String::new, |code| format!(" ({code})"));
+                    format!("authentication failed: the token endpoint of {shop} answered {status}{detail}")
+                },
+            );
             return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Token exchange failed: {error}"),
+                format!("Token exchange failed: {reason}"),
             ));
         }
         Err(error) => return Err(error.into()),
     };
 
-    store_access_token(&app, &shopify_app.handle, &shop, &token, true).await?;
+    offline::install(&mut tx, app.crypto(), &shopify_app.handle, &shop, &token, true).await?;
+    tx.commit().await?;
+    app.client_credentials().forget(&shopify_app.handle, &shop);
 
     // The cookie stays: it only names the browser, and the other
     // installations it started may still be pending. Back to the app in the
@@ -222,24 +245,27 @@ pub(crate) async fn record_uninstall(app: &OpenShop, shopify_app: &str, webhook:
 /// marked.
 ///
 /// An installation by OAuth or the token exchange sets `uninstalled_at` back
-/// to `NULL` (`store_access_token`).
+/// to `NULL` (`offline::install`).
 pub(crate) async fn mark_uninstalled(
     app: &OpenShop,
     shopify_app: &str,
     shop: &str,
     token: Option<&str>,
 ) -> anyhow::Result<bool> {
+    let mut tx = app.installation_locks().turn(shopify_app, shop).await?;
     let marked = sqlx::query(
-        "UPDATE installations SET uninstalled_at = now(), access_token = NULL \
-         WHERE app_handle = $1 AND shop = $2 AND ($3::text IS NULL OR access_token = $3)",
+        "UPDATE installations SET uninstalled_at = now(), access_token = NULL, refresh_token = NULL, \
+           access_token_expires_at = NULL, refresh_token_expires_at = NULL \
+         WHERE app_handle = $1 AND shop = $2 AND ($3::text IS NULL OR (access_token = $3 AND refresh_token IS NULL))",
     )
     .bind(shopify_app)
     .bind(shop)
     .bind(token)
-    .execute(app.db())
+    .execute(&mut *tx)
     .await?
     .rows_affected()
         > 0;
+    tx.commit().await?;
     app.client_credentials().forget(shopify_app, shop);
     app.plans().forget(shopify_app, shop).await;
     Ok(marked)

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{Value, json};
 use shopify_api::transport::{BoxFuture, HttpRequest, HttpResponse, Method, Transport, TransportError};
 
 use super::shopify::{FakeShopify, GraphqlCall};
@@ -109,8 +109,9 @@ type Responder = Arc<dyn Fn(&OutboundRequest) -> Result<OutboundResponse> + Send
 
 /// Records every outbound request and answers it: a GraphQL operation its
 /// [`shopify`](Self::shopify) answers by name, anything else with the
-/// configured responder. Without a responder, a GraphQL operation nothing
-/// answers gets a GraphQL error that names it, and any other request a `404`.
+/// configured responder. Without a responder, unanswered GraphQL operations
+/// get an error that names them, legacy token migrations are declined, and
+/// other requests get a `404`.
 /// A responder that fails is a request that did not reach Shopify.
 #[derive(Default)]
 pub struct MockTransport {
@@ -141,6 +142,25 @@ impl MockTransport {
         responder: impl Fn(&OutboundRequest) -> Result<OutboundResponse> + Send + Sync + 'static,
     ) {
         *locked(&self.responder) = Some(Arc::new(responder));
+    }
+
+    /// Scripts GraphQL without intercepting token requests.
+    pub fn respond_to_graphql(
+        &self,
+        responder: impl Fn(&OutboundRequest) -> Result<OutboundResponse> + Send + Sync + 'static,
+    ) {
+        self.respond_with(move |request| {
+            if request.url.ends_with("/graphql.json") {
+                responder(request)
+            } else {
+                Ok(unmocked_response(request))
+            }
+        });
+    }
+
+    /// Answers GraphQL calls with the same JSON response.
+    pub fn respond_to_graphql_json(&self, body: Value) {
+        self.respond_to_graphql(move |_| Ok(Self::json(200, body.clone())));
     }
 
     /// The Admin API behind this transport, which answers GraphQL operations
@@ -192,10 +212,7 @@ impl Transport for MockTransport {
                 (Some(answer), _, _) => answer,
                 (None, Some(responder), _) => responder(&request),
                 (None, None, Some(call)) => Ok(shopify.unanswered_response(call)),
-                (None, None, None) => Ok(OutboundResponse {
-                    status: 404,
-                    body: "not mocked".to_string(),
-                }),
+                (None, None, None) => Ok(unmocked_response(&request)),
             };
             match response {
                 Ok(response) => Ok(HttpResponse::new(response.status, response.body.into_bytes())
@@ -203,5 +220,17 @@ impl Transport for MockTransport {
                 Err(error) => Err(TransportError::new(format!("{error:#}"))),
             }
         })
+    }
+}
+
+fn unmocked_response(request: &OutboundRequest) -> OutboundResponse {
+    if request.url.ends_with("/admin/oauth/access_token")
+        && request.body["subject_token_type"] == "urn:shopify:params:oauth:token-type:offline-access-token"
+    {
+        return MockTransport::json(400, json!({"error": "invalid_subject_token"}));
+    }
+    OutboundResponse {
+        status: 404,
+        body: "not mocked".to_string(),
     }
 }

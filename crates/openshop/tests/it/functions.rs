@@ -240,14 +240,11 @@ fn graphql_data(state: &mut ShopifyState, query: &str) -> Value {
     })
 }
 
-/// Scripts the Admin GraphQL API; other outbound calls (token exchange) are not mocked.
+/// Scripts the Admin GraphQL API.
 fn mock_shopify(ctx: &TestContext) -> Shopify {
     let state = Shopify::default();
     let shared = state.clone();
-    ctx.transport.respond_with(move |request| {
-        if !request.url.ends_with("/graphql.json") {
-            return Ok(MockTransport::json(404, json!({ "error": "not mocked" })));
-        }
+    ctx.transport.respond_to_graphql(move |request| {
         let query = request.body["query"].as_str().unwrap_or_default();
         let data = graphql_data(&mut shared.lock().unwrap(), query);
         Ok(MockTransport::json(200, json!({ "data": data })))
@@ -616,7 +613,7 @@ async fn normalizes_and_filters_cart_transform_instances_by_deployed_function_ha
 /// the cursor of page `n` is `cursor-n`. `connections` names the connections the
 /// query reads; each answers the same pages.
 fn serve_pages(ctx: &TestContext, connections: &'static [&'static str], pages: Vec<Vec<Value>>) {
-    ctx.transport.respond_with(move |request| {
+    ctx.transport.respond_to_graphql(move |request| {
         let after = request.body["variables"]["after"].as_str();
         let page = after.map_or(0, |cursor| {
             cursor.trim_start_matches("cursor-").parse::<usize>().unwrap()
@@ -730,7 +727,7 @@ async fn lists_every_page_of_generic_and_cart_transform_instances() {
 async fn a_listing_stops_at_a_bounded_number_of_pages() {
     let (ctx, _shopify) = setup().await;
     // A connection that never ends, and one whose cursor does not advance.
-    ctx.transport.respond_with(|request| {
+    ctx.transport.respond_to_graphql(|request| {
         let after = request.body["variables"]["after"]
             .as_str()
             .unwrap_or("none")
@@ -748,7 +745,7 @@ async fn a_listing_stops_at_a_bounded_number_of_pages() {
     assert_eq!(data.as_array().unwrap().len(), graphql_requests(&ctx).len());
     assert_eq!(graphql_requests(&ctx).len(), 20);
 
-    ctx.transport.respond_with(|_| {
+    ctx.transport.respond_to_graphql(|_| {
         Ok(MockTransport::json(
             200,
             json!({ "data": { "discountNodes": {
@@ -1706,14 +1703,14 @@ async fn reports_shopify_failures_as_internal_errors() {
     };
 
     ctx.transport
-        .respond_with(|_| Ok(MockTransport::json(503, json!({ "errors": "Service Unavailable" }))));
+        .respond_to_graphql(|_| Ok(MockTransport::json(503, json!({ "errors": "Service Unavailable" }))));
     for request in attempts(&ctx) {
         let (status, body) = send(request).await;
         assert_eq!(status, 500);
         assert_eq!(body, "Internal Server Error");
     }
 
-    ctx.transport.respond_with(|_| {
+    ctx.transport.respond_to_graphql(|_| {
         Ok(MockTransport::json(
             200,
             json!({ "errors": [{ "message": "Access denied for discountNodes field" }] }),

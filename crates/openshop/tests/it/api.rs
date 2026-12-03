@@ -2260,9 +2260,6 @@ async fn a_malformed_encryption_key_refuses_to_store_secrets() {
     )
     .await
     .unwrap();
-    ctx.transport
-        .respond_json(json!({ "access_token": "shpat_offline", "scope": "read_products" }));
-
     let (status, list) = send(ctx.get("/api/providers")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list[0]["configured"], false);
@@ -2279,7 +2276,7 @@ async fn a_malformed_encryption_key_refuses_to_store_secrets() {
             .unwrap();
         assert_eq!(rows, 0, "{table}");
     }
-    assert!(!ctx.transport.requests().is_empty());
+    assert!(ctx.transport.requests().is_empty());
     ctx.shutdown().await.unwrap();
 }
 

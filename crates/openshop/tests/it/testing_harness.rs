@@ -168,8 +168,8 @@ async fn shopify_answers_each_operation_by_its_name() {
     );
     assert!(ctx.shopify.unanswered().is_empty());
     ctx.shopify.assert_answered();
-    // The transport recorded them too, as before.
-    assert_eq!(ctx.transport.requests().len(), 2);
+    // The transport recorded both Admin API calls as well.
+    assert_eq!(crate::common::graphql_requests(&ctx).len(), 2);
     ctx.shutdown().await.unwrap();
 }
 
@@ -192,12 +192,8 @@ async fn an_operation_nothing_answers_fails_with_its_name() {
     assert_eq!(ctx.shopify.unanswered(), ["Missing"]);
 
     // What `shopify` does not answer goes to the responder of the transport.
-    ctx.transport.respond_with(|_| {
-        Ok(MockTransport::json(
-            200,
-            json!({ "data": { "shop": { "name": "Responder" } } }),
-        ))
-    });
+    ctx.transport
+        .respond_to_graphql_json(json!({ "data": { "shop": { "name": "Responder" } } }));
     assert_eq!(ctx.run_flow("ask", json!({})).await.unwrap(), RunOutcome::Completed);
     assert_eq!(ctx.shopify.unanswered(), ["Missing"]);
     ctx.shutdown().await.unwrap();

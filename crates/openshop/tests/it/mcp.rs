@@ -295,15 +295,10 @@ async fn logged_run(ctx: &TestContext, app_handle: &str, shop: &str) -> Uuid {
     dispatched.run_id
 }
 
-/// Answers Admin GraphQL calls with `body`; anything else (token exchange) is not mocked.
+/// Answers Admin GraphQL calls with `body`.
 fn respond_to_graphql(ctx: &TestContext, status: u16, body: Value) {
-    ctx.transport.respond_with(move |request| {
-        if request.url.ends_with("/graphql.json") {
-            Ok(MockTransport::json(status, body.clone()))
-        } else {
-            Ok(MockTransport::json(404, json!({})))
-        }
-    });
+    ctx.transport
+        .respond_to_graphql(move |_| Ok(MockTransport::json(status, body.clone())));
 }
 
 // ─── Admin API: capabilities ─────────────────────────────────────────
@@ -2254,6 +2249,9 @@ async fn openshop_admin_graphql_gets_the_token_of_the_client_credentials_shop_an
     let issued = issued_tokens.clone();
     ctx.transport.respond_with(move |request| {
         if request.url == format!("https://{SHOP_B}/admin/oauth/access_token") {
+            if request.body["grant_type"] != "client_credentials" {
+                return Ok(MockTransport::json(400, json!({ "error": "invalid_subject_token" })));
+            }
             let number = issued.fetch_add(1, Ordering::SeqCst) + 1;
             return Ok(MockTransport::json(
                 200,
@@ -2491,7 +2489,7 @@ async fn openshop_admin_graphql_reports_shopify_failures_without_hiding_them(ctx
     let issued = create_token_as(ctx, SHOP_B, &["shopify_admin_graphql"], json!({})).await;
     let arguments = json!({ "shop": SHOP_B, "apiVersion": "2026-04", "query": "{ shop { name } }" });
 
-    ctx.transport.respond_with(|_| {
+    ctx.transport.respond_to_graphql(|_| {
         Ok(openshop::testing::OutboundResponse {
             status: 502,
             body: "Bad Gateway".to_string(),
@@ -2511,7 +2509,7 @@ async fn openshop_admin_graphql_reports_shopify_failures_without_hiding_them(ctx
     assert_eq!(result["errors"], json!([{ "message": "Throttled" }]));
     assert!(result.get("responseText").is_none());
 
-    ctx.transport.respond_with(|_| Err(anyhow!("network down")));
+    ctx.transport.respond_to_graphql(|_| Err(anyhow!("network down")));
     let body = call_tool(ctx, &issued.token, "openshop.admin.graphql", arguments).await;
     // The error of a transport is the server's: the client reads an id.
     let message = body["error"]["message"].as_str().unwrap();

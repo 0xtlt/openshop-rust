@@ -100,6 +100,23 @@ fn answer(ctx: &TestContext, status: u16) {
         .respond("Shop", MockTransport::json(status, json!({ "errors": "Not Found" })));
 }
 
+async fn refuse_legacy_token(ctx: &TestContext) {
+    sqlx::query("UPDATE installations SET access_token_expires_at = NULL WHERE shop = $1")
+        .bind(&ctx.shop)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+    ctx.transport.respond_with(|request| {
+        if request.url.ends_with("/admin/oauth/access_token") {
+            return Ok(MockTransport::json(
+                400,
+                json!({ "error": "invalid_requested_token_type" }),
+            ));
+        }
+        Ok(MockTransport::json(401, json!({ "errors": "Invalid access token" })))
+    });
+}
+
 #[tokio::test]
 async fn a_closed_shop_does_not_fail_the_run() {
     let on_error = Arc::new(AtomicUsize::new(0));
@@ -171,7 +188,7 @@ async fn other_failures_of_the_admin_api_still_fail_the_run(ctx: &TestContext) {
 
 #[openshop::test(context())]
 async fn a_refused_offline_token_marks_the_installation_uninstalled(ctx: &TestContext) {
-    answer(ctx, 401);
+    refuse_legacy_token(ctx).await;
     assert_eq!(
         ctx.run_flow("check", json!({})).await.unwrap(),
         RunOutcome::ShopUnavailable { status: 401 }
@@ -190,7 +207,13 @@ async fn a_refused_offline_token_marks_the_installation_uninstalled(ctx: &TestCo
         Ok(match request.body["grant_type"].as_str() {
             Some("urn:ietf:params:oauth:grant-type:token-exchange") => MockTransport::json(
                 200,
-                json!({ "access_token": "reinstalled-token", "scope": "read_products" }),
+                json!({
+                    "access_token": "reinstalled-token",
+                    "refresh_token": "fixture-refresh-token",
+                    "expires_in": 3600,
+                    "refresh_token_expires_in": 7_776_000,
+                    "scope": "read_products",
+                }),
             ),
             _ => MockTransport::json(400, json!({ "error": "shop_not_permitted" })),
         })
@@ -204,7 +227,7 @@ async fn a_refused_offline_token_marks_the_installation_uninstalled(ctx: &TestCo
 
 #[openshop::test(context())]
 async fn a_401_leaves_a_token_stored_since_in_place(ctx: &TestContext) {
-    answer(ctx, 401);
+    refuse_legacy_token(ctx).await;
     let shopify = ctx.app.shopify_client(&ctx.shop, "default");
     assert!(shopify.execute(graphql!("query Shop { shop { id } }")).await.is_err());
     assert_eq!(installation(ctx, &ctx.shop).await, (None, true));

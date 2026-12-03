@@ -29,6 +29,7 @@ use crate::server::webhooks::WebhookDeliveries;
 use crate::shopify::client::ShopifyClient;
 use crate::shopify::client_credentials::ClientCredentials;
 use crate::shopify::endpoints::{Endpoints, ShopifyEndpoints};
+use crate::shopify::offline::InstallationLocks;
 use crate::shopify::partner::{PartnerApi, PartnerApiClient};
 use crate::types::{
     AdminMenuItem, AdminPageId, AdminPageMode, AdminPagesConfig, Cron, ErrorContext, Flow, Function, McpConfig,
@@ -653,6 +654,7 @@ impl OpenShopBuilder {
 struct Inner {
     config: OpenShopConfig,
     db: PgPool,
+    installation_locks: InstallationLocks,
     env: RuntimeEnv,
     crypto: Crypto,
     apps: ShopifyApps,
@@ -721,6 +723,7 @@ impl OpenShop {
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
+                installation_locks: InstallationLocks::new(db.clone()),
                 db,
                 env,
                 crypto,
@@ -744,6 +747,10 @@ impl OpenShop {
 
     pub fn db(&self) -> &PgPool {
         &self.inner.db
+    }
+
+    pub(crate) fn installation_locks(&self) -> &InstallationLocks {
+        &self.inner.installation_locks
     }
 
     pub fn env(&self) -> &RuntimeEnv {

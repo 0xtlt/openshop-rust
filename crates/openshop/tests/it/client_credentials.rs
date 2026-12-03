@@ -69,12 +69,21 @@ impl Shopify {
     fn answer(&self, request: &OutboundRequest) -> OutboundResponse {
         if request.url.ends_with("/admin/oauth/access_token") {
             if request.body["grant_type"] != "client_credentials" {
+                if request.body["subject_token_type"] == "urn:shopify:params:oauth:token-type:offline-access-token" {
+                    return MockTransport::json(400, json!({ "error": "invalid_requested_token_type" }));
+                }
                 if *self.exchange_refused.lock().unwrap() {
                     return MockTransport::json(400, json!({ "error": "invalid_subject_token" }));
                 }
                 return MockTransport::json(
                     200,
-                    json!({ "access_token": "exchange-token", "scope": "read_products" }),
+                    json!({
+                        "access_token": "exchange-token",
+                        "refresh_token": "exchange-refresh-token",
+                        "expires_in": 3600,
+                        "refresh_token_expires_in": 7_776_000,
+                        "scope": "read_products",
+                    }),
                 );
             }
             if let Some(during_grant) = self.during_grant.lock().unwrap().take() {
@@ -1146,6 +1155,7 @@ async fn a_clone_pointed_at_another_shop_sends_that_shop_its_own_token(ctx: &Tes
         .transport
         .requests()
         .iter()
+        .filter(|request| request.url.ends_with("/graphql.json"))
         .map(|request| {
             (
                 request.url.clone(),
@@ -1167,7 +1177,7 @@ async fn a_clone_pointed_at_another_shop_sends_that_shop_its_own_token(ctx: &Tes
     let mut third = client.clone();
     third.shop = "dev-store-3.myshopify.com".to_string();
     assert!(third.graphql(QUERY, ()).await.is_err());
-    assert_eq!(ctx.transport.requests().len(), 3);
+    assert_eq!(graphql_requests(ctx).len(), 3);
 }
 
 // ─── Shopify managed installation ────────────────────────────────────
@@ -1743,7 +1753,7 @@ async fn the_first_session_after_a_launch_replaces_its_token_by_the_exchange(ctx
     let row = stored(ctx, SHOP).await.unwrap();
     assert_eq!(decrypted(ctx, &row).as_deref(), Some("cc-token-1"));
 
-    // The offline token of the exchange, which does not expire, takes its place.
+    // A renewable offline pair takes its place.
     api_request(ctx).await;
     assert_eq!(
         token_requests(ctx),

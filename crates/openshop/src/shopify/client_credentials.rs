@@ -51,10 +51,10 @@ use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use shopify_api::transport::BoxFuture;
 use shopify_api::{Auth, ShopDomain, Shopify, TokenData, TokenStore};
-use sqlx::PgPool;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use super::offline::{InstallationLocks, Stored, stored};
 use super::token_exchange::{HOLD_BACK, TIMEOUT, TokenExchanges};
 use super::{AppShop, app_shop};
 use crate::app::OpenShop;
@@ -212,44 +212,23 @@ pub(crate) struct ClientCredentials {
     reported: StdMutex<HashSet<String>>,
     /// The token exchange of the session token, which falls back to this grant.
     pub(crate) exchanges: TokenExchanges,
-}
-
-/// The installation row of an app and shop.
-pub(crate) struct Stored {
-    pub token: Option<String>,
-    /// The token as the row holds it, to write over it only if it is still there.
-    pub ciphertext: Option<String>,
-    pub uninstalled: bool,
+    pub(crate) legacy_exchanges: TokenExchanges,
 }
 
 impl Stored {
-    /// Its token, unless the shop is marked uninstalled, or the token is one
-    /// this process obtained that is about to expire.
+    /// An installed token that can still be used by callers of the grant.
     fn usable(&self, credentials: &ClientCredentials, shopify_app: &str, shop: &str) -> Option<&str> {
-        self.token
-            .as_deref()
-            .filter(|token| !self.uninstalled && !credentials.expiring(shopify_app, shop, token))
+        let token = self.token.as_ref()?;
+        let leeway = if token.refresh_token.is_some() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(5 * 60)
+        };
+        (!self.uninstalled
+            && !token.expires_within(leeway)
+            && !credentials.expiring(shopify_app, shop, &token.access_token))
+        .then_some(token.access_token.as_str())
     }
-}
-
-/// The installation row of an app and shop, its token decrypted.
-pub(crate) async fn stored(app: &OpenShop, shopify_app: &str, shop: &str) -> Result<Option<Stored>> {
-    let row: Option<(Option<String>, bool)> = sqlx::query_as(
-        "SELECT access_token, uninstalled_at IS NOT NULL FROM installations \
-         WHERE app_handle = $1 AND shop = $2 LIMIT 1",
-    )
-    .bind(shopify_app)
-    .bind(shop)
-    .fetch_optional(app.db())
-    .await?;
-    let Some((ciphertext, uninstalled)) = row else {
-        return Ok(None);
-    };
-    Ok(Some(Stored {
-        token: app.crypto().decrypt_string(ciphertext.as_deref())?,
-        ciphertext,
-        uninstalled,
-    }))
 }
 
 /// Whether a failure that holds back until `held_until` still does.
@@ -294,6 +273,7 @@ impl ClientCredentials {
             clients: Arc::default(),
             reported: StdMutex::default(),
             exchanges: TokenExchanges::default(),
+            legacy_exchanges: TokenExchanges::default(),
         })
     }
 
@@ -355,23 +335,24 @@ impl ClientCredentials {
         *granted == digest(token) && *expires_at - RENEWAL_MARGIN <= Timestamp::now()
     }
 
+    pub(crate) fn obtained(&self, shopify_app: &str, shop: &str, token: &str) -> bool {
+        self.entries()
+            .get(&app_shop(shopify_app, shop))
+            .and_then(|entry| entry.granted)
+            .is_some_and(|(granted, _)| granted == digest(token))
+    }
+
     /// Whether `token` of `shop` may be one the grant gave rather than an
     /// offline token of an installation: `shop` is the one the application
     /// names for the grant, or this process obtained `token`. Such a token
     /// expires: a `401` does not tell that the app was uninstalled.
     pub(crate) fn may_have_granted(&self, shopify_app: &str, shop: &str, token: &str) -> bool {
-        self.configured.as_deref() == Some(shop)
-            || self
-                .entries()
-                .get(&app_shop(shopify_app, shop))
-                .and_then(|entry| entry.granted)
-                .is_some_and(|(granted, _)| granted == digest(token))
+        self.configured.as_deref() == Some(shop) || self.obtained(shopify_app, shop, token)
     }
 
     /// Whether `token` is one this process obtained, for which the token
     /// exchange was not tried yet: the first call says yes, the next ones no.
-    /// The offline token of the exchange does not expire, and is kept over a
-    /// token of about 24 hours when Shopify gives it.
+    /// An offline token pair, when available, can be renewed without a new grant.
     pub fn exchange_due(&self, shopify_app: &str, shop: &str, token: &str) -> bool {
         let mut entries = self.entries();
         let Some(entry) = entries.get_mut(&app_shop(shopify_app, shop)) else {
@@ -401,7 +382,12 @@ impl ClientCredentials {
             return Ok(None);
         };
         let grant = grant.for_shop(shopify_app, &shop);
-        if self.held_back(shopify_app, &shop, &grant) || !self.may_ask(&grant, &shop, stored) {
+        if stored
+            .and_then(|row| row.token.as_ref())
+            .is_some_and(|token| token.refresh_token.is_some())
+            || self.held_back(shopify_app, &shop, &grant)
+            || !self.may_ask(&grant, &shop, stored)
+        {
             return Ok(None);
         }
         if let Err(error) = app.crypto().can_encrypt() {
@@ -414,32 +400,25 @@ impl ClientCredentials {
 
         let current = stored
             .filter(|stored| !stored.uninstalled)
-            .and_then(|stored| stored.token.clone());
+            .and_then(|stored| stored.token.as_ref());
+        let access = current.map(|token| token.access_token.clone());
         let key = (shopify_app.to_string(), shop.clone(), grant.is_vouched());
         let mut clients = locked(&self.clients);
         // A row given another token since (OAuth, the token exchange, another
         // process) makes a new client, which starts from it.
         if let Some(shared) = clients.get(&key)
-            && *locked(&shared.token) == current
+            && *locked(&shared.token) == access
         {
             return Ok(Some(shared.clone()));
         }
 
         let mut auth = Auth::client_credentials(&resolved.api_key, &resolved.api_secret);
-        if let Some(token) = &current {
-            let mut start = TokenData::new(token);
-            // When this process obtained it, the client renews it before it expires.
-            start.expires_at = self
-                .entries()
-                .get(&app_shop(shopify_app, &shop))
-                .and_then(|entry| entry.granted)
-                .filter(|(granted, _)| *granted == digest(token))
-                .map(|(_, expires_at)| expires_at);
-            auth = auth.with_token(start);
+        if let Some(token) = current {
+            auth = auth.with_token(token.clone());
         }
-        let token: HeldToken = Arc::new(StdMutex::new(current));
+        let token: HeldToken = Arc::new(StdMutex::new(access));
         let store = InstallationStore {
-            db: app.db().clone(),
+            installations: app.installation_locks().clone(),
             crypto: app.crypto().clone(),
             entries: self.entries.clone(),
             clients: Arc::downgrade(&self.clients),
@@ -540,7 +519,7 @@ impl ClientCredentials {
                 self.failed(shopify_app, &shop, grant, &client, &error);
                 if superseded(&error) {
                     // What the row holds now, if it is usable.
-                    let now = self::stored(app, shopify_app, &shop).await?;
+                    let now = super::offline::stored(app, shopify_app, &shop).await?;
                     return Ok(now
                         .as_ref()
                         .and_then(|stored| stored.usable(self, shopify_app, &shop))
@@ -592,7 +571,7 @@ struct Seen {
 /// Where a shared client stores the tokens it obtains: the installation row,
 /// encrypted, where it still holds what was seen.
 struct InstallationStore {
-    db: PgPool,
+    installations: InstallationLocks,
     crypto: Crypto,
     entries: Entries,
     /// The registry of the client, which a store that fails leaves.
@@ -620,32 +599,37 @@ impl InstallationStore {
             .crypto
             .encrypt_string(&token.access_token)
             .map_err(|_| unwritten())?;
+        let mut tx = self
+            .installations
+            .turn(&self.shopify_app, shop)
+            .await
+            .map_err(|_| unwritten())?;
         let written: Option<(uuid::Uuid,)> = match &self.grant {
             Grant::Vouched { .. } => sqlx::query_as(
-                "INSERT INTO installations (app_handle, shop, access_token, scopes) VALUES ($1, $2, $3, $4) \
+                "INSERT INTO installations (app_handle, shop, access_token, scopes, access_token_expires_at) VALUES ($1, $2, $3, $4, $8) \
                  ON CONFLICT (app_handle, shop) DO UPDATE SET \
-                   access_token = EXCLUDED.access_token, \
+                   access_token = EXCLUDED.access_token, access_token_expires_at = EXCLUDED.access_token_expires_at, \
                    scopes = COALESCE(EXCLUDED.scopes, installations.scopes), \
                    installed_at = CASE \
                      WHEN installations.uninstalled_at IS NOT NULL OR installations.access_token IS NULL THEN now() \
                      ELSE installations.installed_at END, \
                    uninstalled_at = NULL \
                  WHERE $5 AND installations.access_token IS NOT DISTINCT FROM $6 \
-                   AND (installations.uninstalled_at IS NOT NULL) = $7 \
+                   AND installations.refresh_token IS NULL AND (installations.uninstalled_at IS NOT NULL) = $7 \
                  RETURNING id",
             ),
             Grant::Background if self.configured => sqlx::query_as(
-                "INSERT INTO installations (app_handle, shop, access_token, scopes) VALUES ($1, $2, $3, $4) \
+                "INSERT INTO installations (app_handle, shop, access_token, scopes, access_token_expires_at) VALUES ($1, $2, $3, $4, $8) \
                  ON CONFLICT (app_handle, shop) DO UPDATE SET \
-                   access_token = EXCLUDED.access_token, \
+                   access_token = EXCLUDED.access_token, access_token_expires_at = EXCLUDED.access_token_expires_at, \
                    scopes = COALESCE(EXCLUDED.scopes, installations.scopes) \
                  WHERE installations.uninstalled_at IS NULL \
-                   AND $5 AND installations.access_token IS NOT DISTINCT FROM $6 AND NOT $7 \
+                   AND installations.refresh_token IS NULL AND $5 AND installations.access_token IS NOT DISTINCT FROM $6 AND NOT $7 \
                  RETURNING id",
             ),
             Grant::Background => sqlx::query_as(
-                "UPDATE installations SET access_token = $3, scopes = COALESCE($4, scopes) \
-                 WHERE app_handle = $1 AND shop = $2 AND access_token IS NOT NULL AND uninstalled_at IS NULL \
+                "UPDATE installations SET access_token = $3, scopes = COALESCE($4, scopes), access_token_expires_at = $8 \
+                 WHERE app_handle = $1 AND shop = $2 AND access_token IS NOT NULL AND uninstalled_at IS NULL AND refresh_token IS NULL \
                    AND $5 AND access_token IS NOT DISTINCT FROM $6 AND NOT $7 \
                  RETURNING id",
             ),
@@ -657,9 +641,11 @@ impl InstallationStore {
         .bind(seen.read)
         .bind(seen.ciphertext.as_deref())
         .bind(seen.uninstalled)
-        .fetch_optional(&self.db)
+        .bind(token.expires_at.map(crate::Timestamp::from))
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|_| unwritten())?;
+        tx.commit().await.map_err(|_| unwritten())?;
         Ok(written.map(|_| encrypted))
     }
 }
@@ -744,8 +730,9 @@ mod tests {
 
     fn stored(token: Option<&str>, uninstalled: bool) -> Stored {
         Stored {
-            token: token.map(str::to_string),
+            token: token.map(TokenData::new),
             ciphertext: token.map(str::to_string),
+            refresh_ciphertext: None,
             uninstalled,
         }
     }

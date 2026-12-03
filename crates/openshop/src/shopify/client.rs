@@ -11,7 +11,8 @@ use serde_json::Value;
 use shopify_api::{ApiVersion, Operation, ShopDomain, Shopify};
 use tokio::sync::Mutex;
 
-use super::client_credentials::{Grant, GrantClient, Stored, stored};
+use super::client_credentials::{Grant, GrantClient};
+use super::offline::{self, Stored};
 use super::unavailable::{ShopUnavailable, refusal};
 use super::{AppShop, app_shop};
 use crate::app::OpenShop;
@@ -29,9 +30,11 @@ enum Resolved {
     Stored {
         client: Shopify,
         token: String,
-        /// The token as the row holds it.
+        /// The token as the row holds it, if it can be used to mark an uninstall.
         ciphertext: Option<String>,
     },
+    /// An installed offline token that renews with its refresh token.
+    Expiring(Shopify),
     /// The shared client that renews the token with the client credentials
     /// grant, for a caller of this kind.
     Granted(GrantClient, Grant),
@@ -47,9 +50,9 @@ type Clients = Arc<Mutex<HashMap<AppShop, Resolved>>>;
 /// [`api`](Self::api): pagination, bulk operations, webhook subscriptions.
 ///
 /// Creating a client reads nothing: the access token of the installation is
-/// read from the database at the first request, then kept for that Shopify
-/// app and shop. A clone whose `shop` or `shopify_app` was changed reads the
-/// token of its own app and shop.
+/// read from the database on demand. A clone whose `shop` or `shopify_app`
+/// was changed reads the token of its own app and shop. An expiring offline
+/// token renews using the installation's stored refresh token.
 ///
 /// The shop is checked at each request: `<name>.myshopify.com` or `<name>`,
 /// nothing else, and the address the token goes to is built from it.
@@ -67,7 +70,7 @@ type Clients = Arc<Mutex<HashMap<AppShop, Resolved>>>;
 /// `402`, `403`, `404` or `423`), the call fails with a [`ShopUnavailable`]
 /// (read it with [`shop_unavailable`](crate::shop_unavailable)), and a run
 /// that fails with it for its own shop is not a failure. A `401` to the
-/// offline token of the installation also marks the installation
+/// legacy offline token of the installation also marks the installation
 /// uninstalled, as `app/uninstalled` does: the token is deleted, and a cron
 /// of `.all_shops()` no longer runs for the shop until it installs the app
 /// again. The calls made on the client of [`api`](Self::api) are not
@@ -133,7 +136,45 @@ impl ShopifyClient {
         if let Some(resolved) = self.clients.lock().await.get(&key) {
             return Ok(resolved.clone());
         }
-        let stored = stored(&self.app, &self.shopify_app, &shop).await?;
+        let mut stored = offline::stored(&self.app, &self.shopify_app, &shop).await?;
+        // Legacy installations can be exchanged without a browser session.
+        let configured = self.app.apps().by_handle(Some(&self.shopify_app))?;
+        let domain = ShopDomain::new(&shop)?;
+        let legacy = stored.as_ref().is_some_and(|row| {
+            !row.uninstalled
+                && row.token.as_ref().is_some_and(|token| {
+                    token.refresh_token.is_none()
+                        && token.expires_at.is_none()
+                        && !self
+                            .app
+                            .client_credentials()
+                            .obtained(&self.shopify_app, &shop, &token.access_token)
+                })
+        });
+        if legacy
+            && !configured.api_key.is_empty()
+            && !configured.api_secret.trim().is_empty()
+            && !self
+                .app
+                .client_credentials()
+                .legacy_exchanges
+                .held_back(&self.shopify_app, &shop)
+        {
+            stored = offline::migrate(&self.app, configured, &domain).await?;
+        }
+        let stored = match stored {
+            Some(Stored {
+                token: Some(token),
+                ciphertext: Some(ciphertext),
+                uninstalled: false,
+                ..
+            }) if token.refresh_token.is_some() => {
+                return Ok(Resolved::Expiring(offline::client(
+                    &self.app, configured, &domain, token, ciphertext,
+                )?));
+            }
+            stored => stored,
+        };
         let granted = match &self.grant {
             Some(grant) => self
                 .app
@@ -152,22 +193,22 @@ impl ShopifyClient {
                     ciphertext,
                     ..
                 }),
-            ) => {
-                let oauth = &self.app.apps().by_handle(Some(&self.shopify_app))?.oauth;
+            ) if token.refresh_token.is_none() && !token.expires_within(std::time::Duration::ZERO) => {
                 Resolved::Stored {
-                    client: oauth
-                        .builder(&ShopDomain::new(&shop)?)
-                        .access_token(token.clone())
+                    client: configured
+                        .oauth
+                        .builder(&domain)
+                        .access_token(token.access_token.clone())
                         .build()?,
-                    token,
-                    ciphertext,
+                    ciphertext: ciphertext.filter(|_| token.expires_at.is_none()),
+                    token: token.access_token,
                 }
             }
             _ => Resolved::None,
         };
         // A shop without a token may have one at the next request: a grant
         // held back no longer is, a merchant installed the app.
-        if !matches!(resolved, Resolved::None) {
+        if !legacy && !matches!(resolved, Resolved::None) {
             self.clients.lock().await.insert(key, resolved.clone());
         }
         Ok(resolved)
@@ -182,7 +223,7 @@ impl ShopifyClient {
                 self.shopify_app,
                 self.domain()?,
             ),
-            Resolved::Stored { client, .. } => client.clone(),
+            Resolved::Stored { client, .. } | Resolved::Expiring(client) => client.clone(),
             Resolved::Granted(granted, _) => granted.client.clone(),
         };
         let client = match &self.app.config().shopify_retry {

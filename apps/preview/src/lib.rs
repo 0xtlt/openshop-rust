@@ -122,7 +122,7 @@ impl Preview {
 
         let database = TestDb::create_with_models(&config.models).await?;
         let transport = MockTransport::new();
-        transport.respond_with(move |request| {
+        transport.respond_to_graphql(move |request| {
             let query = request.body["query"].as_str().unwrap_or_default();
             Ok(MockTransport::json(200, json!({ "data": shopify(query) })))
         });

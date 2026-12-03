@@ -3,6 +3,7 @@
 pub mod client;
 pub(crate) mod client_credentials;
 pub mod endpoints;
+pub(crate) mod offline;
 pub mod partner;
 pub(crate) mod token_exchange;
 pub mod unavailable;

@@ -142,8 +142,13 @@ async fn access_tokens_are_never_returned_by_api_responses() {
     };
     let ctx = TestContext::with_options(config(), options).await.unwrap();
     // Installed through the token exchange of the first authenticated request.
-    ctx.transport
-        .respond_json(json!({ "access_token": "shpat_super_secret_token", "scope": "read_products" }));
+    ctx.transport.respond_json(json!({
+        "access_token": "shpat_super_secret_token",
+        "refresh_token": "fixture-refresh-token",
+        "expires_in": 3600,
+        "refresh_token_expires_in": 7_776_000,
+        "scope": "read_products",
+    }));
     let started = post_as(&ctx, SHOP_A, "/api/flows/test-flow/run").await;
     assert_eq!(started.status(), 202);
     let started = started.text().await.unwrap();

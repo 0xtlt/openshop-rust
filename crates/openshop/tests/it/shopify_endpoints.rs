@@ -53,7 +53,16 @@ async fn with_simulator(options: TestOptions) -> TestContext {
 fn simulator_like(transport: &MockTransport) {
     transport.respond_with(|request: &OutboundRequest| {
         Ok(if request.url.ends_with("/admin/oauth/access_token") {
-            MockTransport::json(200, json!({ "access_token": "shpat_sim", "scope": "read_products" }))
+            MockTransport::json(
+                200,
+                json!({
+                    "access_token": "shpat_sim",
+                    "refresh_token": "fixture-refresh-token",
+                    "expires_in": 3600,
+                    "refresh_token_expires_in": 7_776_000,
+                    "scope": "read_products",
+                }),
+            )
         } else {
             MockTransport::json(200, json!({ "data": { "shop": { "name": "Local Supply Co" } } }))
         })

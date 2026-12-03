@@ -920,3 +920,62 @@ async fn the_takeover_refuses_a_required_column_the_model_lacks() {
     );
     db.cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn offline_token_columns_are_nullable_on_a_fresh_database_and_an_upgrade() {
+    for upgrade in [false, true] {
+        let db = empty_database().await;
+        let project = TempProject::new();
+        if upgrade {
+            for migration in FRAMEWORK_MIGRATIONS
+                .iter()
+                .take_while(|migration| migration.id != "0009_openshop_installation_token_expiry")
+            {
+                project.write(
+                    migration.id,
+                    &format!("-- openshop:framework {}\n{}", migration.id, migration.sql),
+                );
+            }
+            migrate_schema(&db.pool, project.path()).await.unwrap();
+            sqlx::query(
+                "INSERT INTO installations (shop, access_token, scopes) VALUES ($1, 'legacy', 'read_products')",
+            )
+            .bind(TEST_SHOP)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        let generated = generate(project.path(), &[], false).unwrap();
+        assert_eq!(generated.len(), if upgrade { 1 } else { FRAMEWORK_MIGRATIONS.len() });
+        migrate_schema(&db.pool, project.path()).await.unwrap();
+        for (column, data_type) in [
+            ("refresh_token", "text"),
+            ("access_token_expires_at", "timestamp with time zone"),
+            ("refresh_token_expires_at", "timestamp with time zone"),
+        ] {
+            assert_eq!(column_type(&db.pool, "installations", column).await, data_type);
+            let nullable: String = sqlx::query_scalar(
+                "SELECT is_nullable::text FROM information_schema.columns WHERE table_schema = current_schema() \
+                 AND table_name = 'installations' AND column_name = $1",
+            )
+            .bind(column)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(nullable, "YES");
+        }
+        if upgrade {
+            let unchanged: bool = sqlx::query_scalar(
+                "SELECT access_token = 'legacy' AND scopes = 'read_products' AND refresh_token IS NULL \
+                 AND access_token_expires_at IS NULL AND refresh_token_expires_at IS NULL FROM installations WHERE shop = $1",
+            )
+            .bind(TEST_SHOP)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert!(unchanged);
+        }
+        db.cleanup().await.unwrap();
+    }
+}

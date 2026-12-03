@@ -213,7 +213,7 @@ pub struct TestOptions {
     /// `client_id` is another, the test is that app: its `client_id` is the
     /// API key.
     pub api_key: String,
-    /// Marks the shop as installed with this access token.
+    /// Marks the shop as installed with this access token, valid for one day.
     pub access_token: Option<String>,
     pub encryption_key: Option<String>,
     /// The `client_credentials_shop` of the application, in place of the one
@@ -439,9 +439,11 @@ impl TestContext {
 
         if let Some(access_token) = &options.access_token {
             sqlx::query(
-                "INSERT INTO installations (shop, access_token, scopes) VALUES ($1, $2, 'read_products,read_orders') \
+                "INSERT INTO installations (shop, access_token, scopes, access_token_expires_at) \
+                 VALUES ($1, $2, 'read_products,read_orders', now() + interval '1 day') \
                  ON CONFLICT (app_handle, shop) DO UPDATE SET \
-                   access_token = EXCLUDED.access_token, scopes = EXCLUDED.scopes, uninstalled_at = NULL",
+                   access_token = EXCLUDED.access_token, scopes = EXCLUDED.scopes, \
+                   access_token_expires_at = EXCLUDED.access_token_expires_at, uninstalled_at = NULL",
             )
             .bind(&options.shop)
             .bind(access_token)

@@ -115,11 +115,8 @@ fn graphql_data(state: &mut ShopifyState, query: &str) -> Value {
 fn mock_shopify(ctx: &TestContext) -> Shopify {
     let state = Shopify::default();
     let shared = state.clone();
-    ctx.transport.respond_with(move |request| {
+    ctx.transport.respond_to_graphql(move |request| {
         let mut state = shared.lock().unwrap();
-        if !request.url.ends_with("/graphql.json") {
-            return Ok(MockTransport::json(404, json!({ "error": "not mocked" })));
-        }
         if state.down {
             return Ok(MockTransport::json(503, json!({ "errors": "Service Unavailable" })));
         }
