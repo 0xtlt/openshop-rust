@@ -387,7 +387,8 @@ fn migration_declined(response: &HttpResponse) -> bool {
     (400..500).contains(&response.status)
         && !matches!(response.status, 408 | 429)
         && OAuthRejection::read(response).is_some_and(|rejection| {
-            rejection.allowed_code().is_some() || rejection.error == "invalid_requested_token_type"
+            rejection.error != "invalid_subject_token"
+                && (rejection.allowed_code().is_some() || rejection.error == "invalid_requested_token_type")
         })
 }
 
@@ -776,5 +777,18 @@ mod tests {
             incomplete[field] = invalid;
             assert!(OfflineResponse::read(&response(incomplete)).is_none());
         }
+    }
+
+    #[test]
+    fn invalid_subject_token_does_not_fall_back_to_legacy_token() {
+        let declined = |error: &str| {
+            migration_declined(&HttpResponse::new(
+                400,
+                json!({ "error": error }).to_string().into_bytes(),
+            ))
+        };
+        assert!(!declined("invalid_subject_token"));
+        assert!(declined("invalid_requested_token_type"));
+        assert!(declined("unsupported_grant_type"));
     }
 }

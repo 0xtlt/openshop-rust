@@ -137,7 +137,8 @@ pub(crate) async fn ensure_installation(
         let exchange = if token.refresh_token.is_some() {
             !token.can_refresh()
         } else {
-            token.expires_within(std::time::Duration::from_secs(5 * 60))
+            token.expires_at.is_none()
+                || token.expires_within(std::time::Duration::from_secs(5 * 60))
                 || credentials.exchange_due(&shopify_app.handle, shop, &token.access_token)
         };
         if !exchange {

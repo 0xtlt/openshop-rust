@@ -69,9 +69,10 @@ impl Shopify {
     fn answer(&self, request: &OutboundRequest) -> OutboundResponse {
         if request.url.ends_with("/admin/oauth/access_token") {
             if request.body["grant_type"] != "client_credentials" {
-                if *self.exchange_refused.lock().unwrap()
-                    || request.body["subject_token_type"] == "urn:shopify:params:oauth:token-type:offline-access-token"
-                {
+                if request.body["subject_token_type"] == "urn:shopify:params:oauth:token-type:offline-access-token" {
+                    return MockTransport::json(400, json!({ "error": "invalid_requested_token_type" }));
+                }
+                if *self.exchange_refused.lock().unwrap() {
                     return MockTransport::json(400, json!({ "error": "invalid_subject_token" }));
                 }
                 return MockTransport::json(

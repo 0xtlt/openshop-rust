@@ -991,6 +991,12 @@ async fn access_token_encrypted_by_the_typescript_implementation_is_still_usable
     let ctx = single_app().await;
     seed_installation(&ctx, "default", SHOP, None, Some(stored)).await;
 
+    sqlx::query("UPDATE installations SET access_token_expires_at = now() + interval '1 day' WHERE shop = $1")
+        .bind(SHOP)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+
     assert_eq!(shopify_access_token_header(&ctx, SHOP).await, "shpat_from_typescript");
 
     // The shop counts as installed: no token exchange, and the row is left as it was.
@@ -1284,21 +1290,26 @@ async fn session_token_request_exchanges_the_token_and_stores_it_encrypted(ctx: 
 }
 
 #[tokio::test]
-async fn session_token_request_skips_the_token_exchange_for_installed_shops() {
-    let options = TestOptions {
-        access_token: Some("existing-token".to_string()),
-        ..with_encryption()
-    };
-    let ctx = TestContext::with_options(config(), options).await.unwrap();
-    ctx.transport
-        .respond_json(json!({ "access_token": "replacement-token", "scope": "write_everything" }));
+async fn session_token_request_replaces_a_legacy_token_for_installed_shops() {
+    let ctx = TestContext::with_options(config(), with_encryption()).await.unwrap();
+    seed_installation(&ctx, "default", SHOP, None, Some("existing-token")).await;
+    ctx.transport.respond_with(|request| {
+        if request.body["subject_token"] == "existing-token" {
+            return Ok(MockTransport::json(400, json!({ "error": "invalid_subject_token" })));
+        }
+        Ok(MockTransport::json(
+            200,
+            offline_pair("replacement-token", "replacement-refresh", "write_everything"),
+        ))
+    });
 
+    assert!(ctx.app.shopify_client(SHOP, "default").api().await.is_err());
     assert_eq!(ctx.get("/api/flows").send().await.unwrap().status(), 200);
 
-    assert!(ctx.transport.requests().is_empty());
+    assert_eq!(exchange_requests(&ctx), 2);
     let row = installation(&ctx, "default", SHOP).await;
-    assert_eq!(row.access_token.as_deref(), Some("existing-token"));
-    assert_eq!(row.scopes.as_deref(), Some("read_products,read_orders"));
+    assert_pair(&ctx, &row, "replacement-token", "replacement-refresh");
+    assert_eq!(row.scopes.as_deref(), Some("write_everything"));
     ctx.shutdown().await.unwrap();
 }
 
@@ -1727,8 +1738,12 @@ async fn parallel_first_use_migrates_a_legacy_installation_in_place(ctx: &TestCo
 #[openshop::test(single_app())]
 async fn an_unsupported_legacy_exchange_keeps_the_existing_token(ctx: &TestContext) {
     seed_installation(ctx, "default", SHOP, None, Some("legacy-access")).await;
-    ctx.transport
-        .respond_with(|_| Ok(MockTransport::json(400, json!({ "error": "invalid_subject_token" }))));
+    ctx.transport.respond_with(|_| {
+        Ok(MockTransport::json(
+            400,
+            json!({ "error": "invalid_requested_token_type" }),
+        ))
+    });
     for _ in 0..2 {
         let client = ctx.app.shopify_client(SHOP, "default").api().await.unwrap();
         assert_eq!(client.access_token().await.unwrap(), "legacy-access");

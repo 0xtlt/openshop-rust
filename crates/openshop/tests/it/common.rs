@@ -356,12 +356,13 @@ pub fn two_shopify_apps_with_one_secret() -> ShopifyConfig {
 }
 
 /// Installs `shop` for the Shopify app `app_handle`, with the scopes
-/// `read_orders`. The token is stored as given: encrypt it first to store it
-/// as the framework does.
+/// `read_orders` and a token valid for one day. Encrypt the token first
+/// to store it as the framework does.
 pub async fn install(db: &PgPool, app_handle: &str, shop: &str, token: Option<&str>, uninstalled: bool) {
     sqlx::query(
-        "INSERT INTO installations (app_handle, shop, access_token, scopes, uninstalled_at) \
-         VALUES ($1, $2, $3, 'read_orders', CASE WHEN $4 THEN now() END)",
+        "INSERT INTO installations (app_handle, shop, access_token, scopes, uninstalled_at, access_token_expires_at) \
+         VALUES ($1, $2, $3, 'read_orders', CASE WHEN $4 THEN now() END, \
+                 CASE WHEN $3 IS NOT NULL AND NOT $4 THEN now() + interval '1 day' END)",
     )
     .bind(app_handle)
     .bind(shop)
