@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.0 - 2026-12-07
+
+First stable `0.1.0` release of `openshop`, `openshop-macros`, and
+`openshop-cli`, graduating from `0.1.0-rc.1` through `0.1.0-rc.13`
+(server-rendered admin with localization and file uploads, Shopify App Pricing
+via the Partner API, expiring offline access tokens with automatic rotation,
+dynamic provider credentials, parent/child flows, concurrency keys, `jiff`
+timestamps, and crates.io packaging).
+
+### Changed
+
+- Updated `shopify_api` from `=1.0.0-rc.6` to stable `1` (`1.0.0`).
+- Required `serde_json >= 1.0.157` (RUSTSEC-2026-0649, RUSTSEC-2026-0650) and
+  updated compatible dependencies in `Cargo.lock` (`anyhow` 1.0.105, `croner`
+  5.0.1, `jiff` 1.1.0, `pin-project-lite` 0.2.19, `rustls` 0.23.48, `toml_edit`
+  0.25.21, `trybuild` 1.0.126…).
+- Updated the `debian:bookworm-slim` base image digest in
+  `templates/shared/Dockerfile`.
+- Removed the `--version` flag requirement from `cargo install --locked
+  openshop-cli` instructions in the README and documentation now that `0.1.0` is
+  not a pre-release.
+
 ## 0.1.0-rc.13
 
 ### Fixed

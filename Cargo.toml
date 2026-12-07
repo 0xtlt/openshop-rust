@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-rc.13"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -20,8 +20,8 @@ homepage = "https://openshop.run/"
 authors = ["Thomas Tastet"]
 
 [workspace.dependencies]
-openshop = { path = "crates/openshop", version = "0.1.0-rc.13" }
-openshop-macros = { path = "crates/openshop-macros", version = "0.1.0-rc.13" }
+openshop = { path = "crates/openshop", version = "0.1.0" }
+openshop-macros = { path = "crates/openshop-macros", version = "0.1.0" }
 
 aes-gcm = "0.11"
 anyhow = "1"
@@ -53,13 +53,13 @@ schemars = "1"
 sentry = { version = "0.49", default-features = false, features = ["anyhow", "backtrace", "contexts", "debug-images", "httpdate", "panic"] }
 scrypt = { version = "0.12", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_urlencoded = "0.7"
 sha2 = "0.11"
 # The Shopify Admin API: the GraphQL client and `graphql!`, tokens, OAuth,
 # session tokens, app proxies and webhooks. Without its HTTP client: its
 # requests go through the `reqwest` of the workspace (`ReqwestTransport`).
-shopify_api = { version = "=1.0.0-rc.6", default-features = false, features = ["oauth", "webhooks"] }
+shopify_api = { version = "1", default-features = false, features = ["oauth", "webhooks"] }
 sqlx = { version = "0.9", default-features = false, features = ["derive", "json", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid"] }
 subtle = "2"
 syn = { version = "3", features = ["full"] }
