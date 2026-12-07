@@ -35,11 +35,10 @@ which the application binary answers with the usage of `run` (see
 `openshop build --help` print the help of cargo.
 
 Install the CLI from crates.io. `--locked` builds it with the versions of the
-dependencies it was published with, and a release candidate is installed only
-when its version is named:
+dependencies it was published with:
 
 ```bash
-cargo install --locked openshop-cli --version 0.1.0-rc.13
+cargo install --locked openshop-cli
 ```
 
 The CLI of `main`, before a release, installs from the repository:
@@ -54,7 +53,7 @@ openshop --version
 ```
 
 ```text
-openshop 0.1.0-rc.13 (1b8a53a4cac9)
+openshop 0.1.0 (1b8a53a4cac9)
 ```
 
 The version of the CLI, then, for a CLI built from the repository, the first
