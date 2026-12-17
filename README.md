@@ -1,7 +1,31 @@
-# OpenShop (Rust)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/header-dark.png">
+    <img alt="OpenShop (Rust)" src="assets/brand/header-light.png" width="452" height="100">
+  </picture>
+</p>
 
-Build Shopify integrations in Rust with background flows, configurable
-service providers, and an admin rendered by the server.
+<h3 align="center">Shopify integrations in Rust. Single binary.</h3>
+
+<p align="center">Background flows, configurable service providers, and a server-rendered admin UI.</p>
+
+<p align="center">
+  <a href="https://openshop.run/"><img alt="Website: openshop.run" src="https://img.shields.io/badge/website-openshop.run-2fa66a?style=for-the-badge&labelColor=1f2430"></a>
+</p>
+
+<p align="center">
+  <a href="https://crates.io/crates/openshop"><img alt="crates.io: openshop" src="https://img.shields.io/crates/v/openshop?style=flat&label=openshop&labelColor=0d1117&color=2fa66a"></a>&nbsp;
+  <a href="https://github.com/0xtlt/openshop-rust/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/0xtlt/openshop-rust?style=flat&label=release&labelColor=0d1117&color=1f2430"></a>&nbsp;
+  <a href="#start-here"><img alt="Rust 1.94+" src="https://img.shields.io/badge/rust-1.94%2B-1f2430?style=flat&labelColor=0d1117"></a>&nbsp;
+  <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1f2430?style=flat&labelColor=0d1117"></a>
+</p>
+
+<p align="center">
+  <a href="#start-here">Start here</a> &nbsp;·&nbsp;
+  <a href="#what-an-application-looks-like">Example</a> &nbsp;·&nbsp;
+  <a href="#how-it-fits-together">Architecture</a> &nbsp;·&nbsp;
+  <a href="https://docs.openshop.run/">Docs</a>
+</p>
 
 This is the Rust implementation of [OpenShop](https://github.com/0xtlt/OpenShop).
 It keeps the same model, HTTP API, database schema and admin screens as the
