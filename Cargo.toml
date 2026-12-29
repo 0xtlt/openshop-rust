@@ -41,7 +41,7 @@ jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundl
 jiff-sqlx = { version = "1", features = ["postgres"] }
 indexmap = { version = "2", features = ["serde"] }
 # The HTML of the admin pages, which the server renders: `html!`.
-maud = "0.27"
+maud = "0.28"
 notify = "9"
 proc-macro2 = "1"
 quote = "1"
